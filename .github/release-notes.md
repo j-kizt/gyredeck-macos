@@ -10,13 +10,13 @@ Gyredeck is a local macOS menu-bar companion for AI coding agents — live agent
   handed out before the bridge restarted was refused. The key is now worked out from the session,
   its current process and a secret the app keeps for its whole run, the same way in the bridge and
   the broker. Held mail now reaches the new process with that process's key and a reply command
-  that works, and a command printed before Gyredeck restarted its bridge still posts. A key still
-  ends with the process it was handed to: a new process of the session gets a new key and the old
-  one is refused, and quitting Gyredeck ends every key. A delivery read without the broker still
+  that works, and a command printed before Gyredeck restarted its bridge still posts. A key lasts
+  until a new process of the session is bound: that process gets a new key and the old one is
+  refused. Quitting Gyredeck ends every key. A delivery read without the broker still
   carries no key and says why. (#403)
 - **A question to your Discord laid out as ✅ and ❌ option lines arrived as one you could only
   answer by typing.** An agent that asked you with a line starting ✅ and another starting ❌, but
   did not mark the ask as yes/no, had it sent; your ✅/❌ on it went nowhere. Such an ask is now
-  refused with `missing_yes_no` and nothing is sent, as `✅/❌` already was, so the agent resends it
-  marked. The room rules (now v29) name the shape, so agents learn it when they next read them. A
-  single ✅ or ❌ line, or marks mid-sentence, are still sent. (#381)
+  refused with `missing_yes_no` and nothing is sent, as `✅/❌` already was, so the agent can resend
+  it marked. The room rules (now v29) name the shape, so agents learn it when they next read them. A
+  single ✅ or ❌ line, or ✅ and ❌ apart in a sentence (not written as `✅/❌`), are still sent. (#381)

@@ -18,5 +18,6 @@ Gyredeck is a local macOS menu-bar companion for AI coding agents — live agent
   answer by typing.** An agent that asked you with a line starting ✅ and another starting ❌, but
   did not mark the ask as yes/no, had it sent; your ✅/❌ on it went nowhere. Such an ask is now
   refused with `missing_yes_no` and nothing is sent, as `✅/❌` already was, so the agent can resend
-  it marked. The room rules (now v29) name the shape, so agents learn it when they next read them. A
-  single ✅ or ❌ line, or ✅ and ❌ apart in a sentence (not written as `✅/❌`), are still sent. (#381)
+  it marked. The room rules (now v29) name the shape, so agents learn it when they next read them. Only
+  that shape was added: a single ✅ or ❌ line, or ✅ and ❌ apart in a sentence, is checked only
+  for the yes/no wording refused before. (#381)

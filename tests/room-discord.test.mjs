@@ -685,7 +685,10 @@ test("#381 an unmarked yes/no-worded ask to the owner is refused; other unmarked
       headers: { "content-type": "application/json", ...peer },
       body: JSON.stringify({ from: "peer-a", to: "gyredeck-owner-discord", ...body }),
     }).then(async (r) => ({ status: r.status, body: await r.json() }));
-    for (const text of ["merge ไหม ตอบ ใช่/ไม่", "Ship it? yes/no", "Ship it? YES / NO", "go on? y/n", "ตอบ ✅/❌", "ตอบ ❌/✅"]) {
+    for (const text of ["merge ไหม ตอบ ใช่/ไม่", "Ship it? yes/no", "Ship it? YES / NO", "go on? y/n", "ตอบ ✅/❌", "ตอบ ❌/✅",
+      // #381 reopened (sync-9k87 seq 56–73): the option lines the rules teach, either order.
+      "ผ่านไหม\n✅ ผ่าน → merge\n❌ ยังไม่ผ่าน → แก้ต่อ\n⏳ รอคำตอบ", "Go on?\n  ❌ stop\n  ✅ go",
+      "Go on?\r\n✅ go\r\n\t❌ stop", "✅\uFE0F go\n\n❌\uFE0F stop"]) {
       const refused = await post({ kind: "ask", text });
       assert.equal(refused.status, 400, text);
       assert.equal(refused.body.error, "missing_yes_no", text);
@@ -695,6 +698,10 @@ test("#381 an unmarked yes/no-worded ask to the owner is refused; other unmarked
     assert.equal(marked.body.ok, true, "the same ask marked goes through");
     assert.equal("hint" in marked.body, false, "and carries no hint");
     const typed = await post({ kind: "ask", text: "Which plan?" });
+    const oneMark = await post({ kind: "ask", text: "✅ tests pass. Which plan next?" });
+    assert.equal(oneMark.body.ok, true, "a ✅ line with no ❌ line is not an option pair, so it is sent");
+    const inline = await post({ kind: "ask", text: "Tests ✅, lint ❌ — which first?" });
+    assert.equal(inline.body.ok, true, "marks inside a line are not option lines");
     assert.equal(typed.body.ok, true, "an unmarked ask not worded yes/no is sent");
     assert.match(typed.body.hint, /only by typing/);
     const told = await post({ kind: "tell", text: "done, yes/no not needed" });
@@ -708,10 +715,15 @@ test("#381 an unmarked yes/no-worded ask to the owner is refused; other unmarked
     assert.equal(toEveryone.ok, true, "only an ask to the owner is checked");
     assert.equal("hint" in toEveryone, false);
     const messages = await readRoom(h, code);
-    assert.equal(messages.filter((m) => /yes\s*\/\s*no|y\/n|ใช่\/ไม่|✅\/❌|❌\/✅/i.test(m.text) && m.kind === "ask" && m.to === "gyredeck-owner-discord" && m.yesNo !== true).length, 0, "nothing refused was published");
+    assert.equal(messages.filter((m) => (/yes\s*\/\s*no|y\/n|ใช่\/ไม่|✅\/❌|❌\/✅/i.test(m.text) || (/^\s*✅/mu.test(m.text) && /^\s*❌/mu.test(m.text))) && m.kind === "ask" && m.to === "gyredeck-owner-discord" && m.yesNo !== true).length, 0, "nothing refused was published");
   } finally {
     await h.stop();
   }
+});
+
+test("rules v29 name option lines — one starting with ✅, one with ❌ — as yes/no wording (#381 reopened)", () => {
+  assert.ok(ROOM_RULES_VERSION >= 29, "introduced in v29");
+  assert.match(roomRules("http://127.0.0.1:47621"), /a line starting with ✅ and another with ❌/);
 });
 
 test("rules v25 say an unmarked yes/no-worded ask to the owner is refused with missing_yes_no", () => {

@@ -8,7 +8,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { connect as netConnect, createServer } from "node:net";
 import { randomBytes, randomUUID } from "node:crypto";
 import test, { after } from "node:test";
-import { MAIL_MAX_NOTICES, ROOM_RULES_VERSION } from "../adapters/bridge/gyredeck-bridge.mjs";
+import { MAIL_MAX_NOTICES, ROOM_RULES_VERSION, deriveMemberKey } from "../adapters/bridge/gyredeck-bridge.mjs";
 import { fileURLToPath } from "node:url";
 
 // A path inside an `sh -c` string, quoted so a TMPDIR with a space still names one file.
@@ -974,7 +974,7 @@ test("antigravity PreInvocation delivers mail into injectSteps exactly once", as
     // refused (#403 F2): it is told so instead of handed a command. The keyed command is
     // covered by "#403 F2 invariant 4".
     const replyStep = withReply.at(-1).ephemeralMessage;
-    assert.match(replyStep, /carries none\. Either it did not come through the Gyredeck broker, or it was held over from an earlier process/);
+    assert.match(replyStep, /carries none: it did not come through the Gyredeck broker\. A later delivery/);
     assert.doesNotMatch(replyStep, /curl/);
     assert.doesNotMatch(replyStep, new RegExp(token));
 
@@ -1238,7 +1238,7 @@ test("claude UserPromptSubmit delivers mail as additional context exactly once",
     // A session in no room is not told about member keys with its mail (#403).
     assert.doesNotMatch(context, /neither the session's own member key/);
     // Read without the broker: no key, so no command, and it is told why (#403 F2).
-    assert.match(context, /carries none\. Either it did not come through the Gyredeck broker, or it was held over from an earlier process/);
+    assert.match(context, /carries none: it did not come through the Gyredeck broker\. A later delivery/);
     assert.doesNotMatch(context, /curl/);
     assert.doesNotMatch(context, new RegExp(token));
 
@@ -13335,7 +13335,7 @@ for (const path of rereadPaths) {
         // #294: a post in its name takes its key, so no REPLY command is printed without one.
         const reply = result.steps.filter((text) => text.startsWith("The mail above can be read but not answered"));
         assert.equal(reply.length, 1, "premise: mail addressed to it was delivered");
-        assert.match(reply[0], /carries none\. Either it did not come through the Gyredeck broker, or it was held over from an earlier process/);
+        assert.match(reply[0], /carries none: it did not come through the Gyredeck broker\. A later delivery/);
         assert.ok(!reply[0].includes("curl"), "and no REPLY it could not run");
       } else {
         assert.equal(own.length + notes.length, 0, "I3: neither line when nothing was delivered");
@@ -17160,7 +17160,7 @@ test("#403 audit R2: an unconfirmed Claude member is handed no command, and a ro
     assert.doesNotMatch(pending, /curl -s -X POST/, "no command for an unconfirmed member");
     broker1.close();
 
-    // agy, confirmed room member, a batch held over from an earlier process: the broker strips its key.
+    // agy, confirmed room member, a batch that reaches the hook with no key: the one reason is told.
     await f.call("POST", `/sync/rooms/${code}/members`, { conversationId: f.agy });
     const minted = await f.call("POST", `/sync/rooms/${code}/members/${f.agy}/join-code`, {});
     const port = JSON.parse(await readFile(join(f.home, ...CONFIG_DIR, "gyredeck.config.json"), "utf8")).port;
@@ -17181,8 +17181,43 @@ test("#403 audit R2: an unconfirmed Claude member is handed no command, and a ro
     const held = await f.agySteps();
     await broker2.close();
     assert.ok(held.includes("held question"), `premise: the held mail is shown: ${held}`);
-    assert.match(held, /carries none\. Either it did not come through the Gyredeck broker, or it was held over from an earlier process/, "R2-M2: the true reason");
+    assert.match(held, /carries none: it did not come through the Gyredeck broker\. A later delivery/, "R2-M2: the true reason");
     assert.doesNotMatch(held, /could not vouch|curl -s -X POST/);
+  } finally {
+    await f.close();
+  }
+});
+
+test("#403 R2-S1: a private ask held for an earlier process reaches the new one with the new process's key, and the Claude and Antigravity answers both post", async () => {
+  const f = await f2Fixture("r2s1", { withBroker: false });
+  try {
+    for (const [who, as, read] of [["claude", f.claude, f.claudeContext], ["agy", f.agy, f.agySteps]]) {
+      assert.equal((await f.call("POST", "/broker/bound", { conversationId: as, generation: 1 })).status, 200);
+      await f.ask(as, `held for ${who}`);
+      // The broker takes the batch for process 1 and holds it unacked; the session's process 2 binds.
+      const taken = (await f.call("GET", `/mail/inbox?as=${as}&collect=1&limit=10`)).body;
+      assert.ok(taken.messages.some((m) => m.text === `held for ${who}`), `premise: the ask was taken for process 1`);
+      assert.equal((await f.call("POST", "/broker/bound", { conversationId: as, generation: 2 })).status, 200);
+      const batch = { ...taken, v: 1, boundTo: as, delivery: 9, redelivered: true, memberKey: deriveMemberKey(TEST_APP_WORD, as, 2) };
+      delete batch.room;
+      const broker = await fakeBroker(f.home, (request) => request.bind
+        ? { v: 1, ok: true, bound: { conversationId: as, pid: 2 } }
+        : request.collect ? batch : { v: 1, ok: true, acked: 9 });
+      let text;
+      try {
+        text = await read();
+      } finally {
+        await broker.close();
+      }
+      assert.ok(text.includes(`held for ${who}`), `${who}: the held ask reaches process 2: ${text}`);
+      const { command, out } = f.runPrinted(text, `R2S1-${who.toUpperCase()}`);
+      assert.ok(command.includes(deriveMemberKey(TEST_APP_WORD, as, 2)), `${who}: the command carries generation 2's key`);
+      assert.match(out, /"ok":true/, `${who}: the answer posts: ${out}`);
+      const stale = spawnSync("/bin/sh", ["-c", command.replace(deriveMemberKey(TEST_APP_WORD, as, 2), deriveMemberKey(TEST_APP_WORD, as, 1)).replace("YOUR REPLY HERE", "STALE")], { env: { ...process.env, HOME: f.home }, encoding: "utf8" });
+      assert.match(stale.stdout, /not_your_key/, `${who}: process 1's key is refused: ${stale.stdout}`);
+    }
+    const replies = (await f.said()).filter((line) => /:(R2S1-|STALE)/.test(line));
+    assert.deepEqual(replies, [`${f.claude}:R2S1-CLAUDE`, `${f.agy}:R2S1-AGY`], "each answer landed in the first sender's mailbox, and nothing stale did");
   } finally {
     await f.close();
   }
@@ -17194,13 +17229,13 @@ test("#403 F2 invariant 5: with no broker a session in no room still reads its m
     await f.ask(f.agy, "agy over TCP");
     const steps = await f.agySteps();
     assert.ok(steps.includes("agy over TCP"), `the read keeps working over TCP: ${steps}`);
-    assert.match(steps, /carries none\. Either it did not come through the Gyredeck broker, or it was held over from an earlier process/);
+    assert.match(steps, /carries none: it did not come through the Gyredeck broker\. A later delivery/);
     assert.doesNotMatch(steps, /x-gyredeck-member/, "no key");
     assert.doesNotMatch(steps, /curl -s -X POST/, "and no command that would only be refused");
     await f.ask(f.claude, "claude over TCP");
     const context = await f.claudeContext();
     assert.ok(context.includes("claude over TCP"), `the Claude read keeps working over TCP too: ${context}`);
-    assert.match(context, /carries none\. Either it did not come through the Gyredeck broker, or it was held over from an earlier process/);
+    assert.match(context, /carries none: it did not come through the Gyredeck broker\. A later delivery/);
     assert.doesNotMatch(context, /x-gyredeck-member|curl -s -X POST/);
   } finally {
     await f.close();

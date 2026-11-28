@@ -215,6 +215,28 @@ pub(crate) struct Policy {
     pub confirm: Confirmer,
     pub use_approval: ApprovalUser,
     pub room_of: RoomReader,
+    /// The broker secret the member key is derived from (#403 R2), the one the bridge was
+    /// handed. With one, every batch the broker hands carries the key of the session's
+    /// generation it is handed for; `None` only in tests that do not look at keys.
+    pub member_key_secret: Option<String>,
+}
+
+/// The session's member key (#403 R2): HMAC-SHA256 keyed by the broker secret (lowercase hex,
+/// as ASCII) over `gyredeck-member-key/v1 NUL session NUL generation`, as lowercase hex. The
+/// bridge's `deriveMemberKey` computes the same; a pinned vector in both suites holds them to it.
+pub(crate) fn derive_member_key(secret: &str, session: &str, generation: u64) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.to_ascii_lowercase().as_bytes());
+    let tag = ring::hmac::sign(&key, format!("gyredeck-member-key/v1\0{session}\0{generation}").as_bytes());
+    tag.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// A batch is handed with the key of the generation it is handed for, never one it was stored
+/// with (#403 R2): a held batch outlives the process, and a key copied into it would be the
+/// dead process's.
+fn stamp_member_key(batch: &mut Value, policy: &Policy, session: &str, generation: u64) {
+    if let (Some(secret), Value::Object(map)) = (policy.member_key_secret.as_deref(), batch) {
+        map.insert("memberKey".to_string(), Value::String(derive_member_key(secret, session, generation)));
+    }
 }
 
 /// The sessions bound to processes, both ways, and the rules that govern them.
@@ -492,7 +514,10 @@ impl Bindings {
     }
 
     /// Keep a batch for this session until it is acknowledged; answers its delivery id.
-    pub(crate) fn hold(&mut self, session: &str, generation: u64, batch: Value) -> u64 {
+    pub(crate) fn hold(&mut self, session: &str, generation: u64, mut batch: Value) -> u64 {
+        if let Value::Object(map) = &mut batch {
+            map.remove("memberKey");
+        }
         self.next_delivery += 1;
         self.outstanding.insert(session.to_string(), (self.next_delivery, generation, batch));
         self.next_delivery
@@ -542,6 +567,15 @@ impl Bindings {
             let batch_room = map.get("room").and_then(Value::as_str).map(str::to_string);
             let instance = map.get("roomInstance").and_then(Value::as_str).map(str::to_string);
             parked.park(session, batch_room.as_deref(), instance.as_deref(), room_messages, room_missed);
+            // The room as the dead process saw it is not the new one's (#403 R2): the new
+            // process is out of the room until it is let in again (#332), so a roster that says
+            // it is confirmed would hand it a REPLY the room refuses. What stays is its own mail,
+            // answered as mailbox mail.
+            for key in ["roomInstance", "rules", "watching", "onWatch", "roster"] {
+                map.remove(key);
+            }
+            map.insert("room".to_string(), Value::Null);
+            map.insert("members".to_string(), json!([]));
             parked.bound(session);
             if parked.messages.is_empty() && parked.missed.is_empty() {
                 self.parked.remove(session);
@@ -794,6 +828,9 @@ pub(crate) fn handle_request(
                         map.insert("delivery".to_string(), json!(delivery));
                         map.insert("redelivered".to_string(), Value::Bool(true));
                     }
+                    if let Some(generation) = table.generation_of(&session) {
+                        stamp_member_key(&mut batch, policy, &session, generation);
+                    }
                     return batch;
                 }
             }
@@ -866,6 +903,7 @@ pub(crate) fn handle_request(
                 if let (Some(delivery), Value::Object(map)) = (delivery, &mut answer) {
                     map.insert("delivery".to_string(), json!(delivery));
                 }
+                stamp_member_key(&mut answer, policy, &session, generation);
                 answer
             }
             Err(message) => refused("bridge", message),
@@ -1037,7 +1075,7 @@ impl BrokerState {
     }
 
     /// The production policy: the OS answers eligibility and liveness, the bridge collects.
-    pub(crate) fn start_default(&self, collect: Collector, report_bound: BoundReporter, confirm: Confirmer, use_approval: ApprovalUser, room_of: RoomReader) -> Result<(), String> {
+    pub(crate) fn start_default(&self, collect: Collector, report_bound: BoundReporter, confirm: Confirmer, use_approval: ApprovalUser, room_of: RoomReader, secret: String) -> Result<(), String> {
         let path = broker_socket_path().ok_or_else(|| "HOME is not set".to_string())?;
         self.start(
             path,
@@ -1050,6 +1088,7 @@ impl BrokerState {
                 confirm,
                 use_approval,
                 room_of,
+                member_key_secret: Some(secret),
             },
         )
     }
@@ -1527,6 +1566,7 @@ mod tests {
             chain_holds: Arc::new(|_| true),
             collect: Arc::new(|session: &str, limit: u64, waking_only: bool| Ok(json!({ "ok": true, "messages": [], "askedFor": session, "limit": limit, "wakingOnly": waking_only }))),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         }
     }
 
@@ -1852,6 +1892,7 @@ mod tests {
             chain_holds: Arc::new(|_| false),
             collect: Arc::new(|_, _, _| Ok(json!({ "ok": true }))),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s" } }), Some(&claude), &bindings, &policy)["error"], "unattested");
@@ -1865,6 +1906,7 @@ mod tests {
         let generations = Arc::new(Mutex::new(Vec::new()));
         let fail_next = Arc::new(Mutex::new(false));
         let policy = Policy {
+            member_key_secret: None,
             confirm: Arc::new(|_, _, _| Ok((200, json!({})))),
             use_approval: Arc::new(|_, _, _| Ok((404, json!({ "ok": false, "allowed": false })))),
             room_of: Arc::new(|_| Ok((200, json!({ "ok": true, "room": null, "members": [], "you": null })))),
@@ -1910,6 +1952,7 @@ mod tests {
         let bindings = Mutex::new(Bindings::default());
         let bridge_up = Arc::new(Mutex::new(false));
         let policy = Policy {
+            member_key_secret: None,
             confirm: Arc::new(|_, _, _| Ok((200, json!({})))),
             use_approval: Arc::new(|_, _, _| Ok((404, json!({ "ok": false, "allowed": false })))),
             room_of: Arc::new(|_| Ok((200, json!({ "ok": true, "room": null, "members": [], "you": null })))),
@@ -1940,6 +1983,7 @@ mod tests {
         let bridge = Arc::new(Mutex::new(Some("A")));
         let heard = Arc::new(Mutex::new(Vec::new()));
         let policy = Policy {
+            member_key_secret: None,
             confirm: Arc::new(|_, _, _| Ok((200, json!({})))),
             use_approval: Arc::new(|_, _, _| Ok((404, json!({ "ok": false, "allowed": false })))),
             room_of: Arc::new(|_| Ok((200, json!({ "ok": true, "room": null, "members": [], "you": null })))),
@@ -2027,6 +2071,7 @@ mod tests {
                 }
             }),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         let other = peer(52, 50, "claude");
@@ -2073,6 +2118,7 @@ mod tests {
                 move |_: &str, _, _| Ok(if *full.lock().unwrap() { json!({ "ok": true, "messages": [{ "room": "s1", "seq": 1, "text": "x" }] }) } else { json!({ "ok": true, "messages": [] }) })
             }),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2138,6 +2184,7 @@ mod tests {
                 }
             }),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let agy = peer(42, 40, "agy");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&agy), &bindings, &policy)["ok"], true);
@@ -2185,6 +2232,7 @@ mod tests {
                 }
             }),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2210,6 +2258,7 @@ mod tests {
             chain_holds: Arc::new(|_| true),
             collect: Arc::new(|_: &str, _, _| Ok(json!({ "ok": true, "messages": [{ "seq": 1, "text": "for-s1" }] }))),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2248,6 +2297,7 @@ mod tests {
                 }
             }),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         });
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2288,6 +2338,7 @@ mod tests {
                 }
             }),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         });
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2313,6 +2364,7 @@ mod tests {
     /// on a table where the processes in `dead` have exited.
     fn gated_reports(dead: &Arc<Mutex<Vec<i32>>>, gates: &Arc<(Mutex<Vec<u64>>, std::sync::Condvar)>, reported: &Arc<Mutex<Vec<u64>>>) -> Policy {
         Policy {
+            member_key_secret: None,
             confirm: Arc::new(|_, _, _| Ok((200, json!({})))),
             use_approval: Arc::new(|_, _, _| Ok((404, json!({ "ok": false, "allowed": false })))),
             room_of: Arc::new(|_| Ok((200, json!({ "ok": true, "room": null, "members": [], "you": null })))),
@@ -2520,6 +2572,75 @@ mod tests {
         assert_eq!(back_in["messages"][0]["text"], "ROOM-SECRET", "handed over once it is: {back_in}");
     }
 
+    const VECTOR_SECRET: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn the_member_key_matches_the_pinned_vector_the_bridge_suite_also_holds() {
+        // tests/room-reader-key.test.mjs pins the same three values for deriveMemberKey (#403 R2).
+        assert_eq!(derive_member_key(VECTOR_SECRET, "vector-session-0001", 7), "3074d15e8e18cbf4e514d1888bf3cba55c27b1c6ad34f0cb824d3c2859c7913e");
+        assert_eq!(derive_member_key(VECTOR_SECRET, "vector-session-0001", 8), "4959655343fac8c919f3edaf6f17255ad3a2bef148749527a0d6f0db7e18b5d9", "another generation, another key");
+        assert_eq!(derive_member_key(VECTOR_SECRET, "vector-session-0002", 7), "8ded41c80625e95762fdfe82cdeb5cf5efba40123d47a9bcd008701a69756059", "another session, another key");
+        assert_eq!(derive_member_key(&VECTOR_SECRET.to_ascii_uppercase(), "vector-session-0001", 7), derive_member_key(VECTOR_SECRET, "vector-session-0001", 7), "the secret is read as the bridge reads it, lowercase");
+    }
+
+    #[test]
+    fn a_batch_handed_again_carries_the_key_of_the_generation_it_is_handed_to_never_a_stored_one() {
+        let bindings = Mutex::new(Bindings::default());
+        let policy = Policy {
+            collect: Arc::new(|_: &str, _, _| Ok(json!({ "ok": true, "memberKey": "BRIDGE-KEY", "messages": [{ "room": "s1", "seq": 1, "text": "ASK" }], "room": null, "members": [] }))),
+            eligible: Arc::new(|_: &Peer| Ok(KnownCli::Claude)),
+            member_key_secret: Some(VECTOR_SECRET.to_string()),
+            ..policy_accepting_everything()
+        };
+        let claude = peer(42, 40, "claude");
+        assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&claude), &bindings, &policy)["ok"], true);
+        let generation = bindings.lock().unwrap().generation_of("s1").expect("premise: bound with a generation");
+        let expected = derive_member_key(VECTOR_SECRET, "s1", generation);
+        let first = ask(json!({ "v": 1, "collect": {} }), Some(&claude), &bindings, &policy);
+        assert_eq!(first["memberKey"], expected.as_str(), "the fresh answer carries the derived key: {first}");
+        let (_, held) = bindings.lock().unwrap().outstanding_for("s1").expect("premise: the batch is held, unacknowledged");
+        assert!(held.get("memberKey").is_none(), "nothing stored with the batch: {held}");
+        let again = ask(json!({ "v": 1, "collect": {} }), Some(&claude), &bindings, &policy);
+        assert_eq!(again["redelivered"], true, "premise: handed again from the broker's hold");
+        assert_eq!(again["memberKey"], expected.as_str(), "and stamped again at hand-out: {again}");
+    }
+
+    #[test]
+    fn a_batch_held_for_an_earlier_process_reaches_the_new_one_with_its_key_and_no_room_view() {
+        let bindings = Mutex::new(Bindings::default());
+        let dead = Arc::new(Mutex::new(vec![]));
+        let policy = Policy {
+            collect: Arc::new(|_: &str, _, _| Ok(json!({ "ok": true, "memberKey": "OLD-KEY", "messages": [
+                { "room": "s1", "seq": 1, "replyTo": "sender-1", "text": "OWN-ASK" },
+                { "room": "room-x", "seq": 7, "text": "ROOM-MAIL" },
+            ], "room": "room-x", "roomInstance": "i-1", "rules": { "version": 1 }, "watching": true, "onWatch": [7], "roster": { "version": 3 },
+               "members": [{ "conversationId": "s1", "you": true, "confirmed": true }] }))),
+            alive: Arc::new({ let dead = Arc::clone(&dead); move |key: ProcessKey| !dead.lock().unwrap().contains(&key.pid) }),
+            eligible: Arc::new(|_: &Peer| Ok(KnownCli::Claude)),
+            member_key_secret: Some(VECTOR_SECRET.to_string()),
+            ..policy_accepting_everything()
+        };
+        let first = peer(42, 40, "claude");
+        assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&first), &bindings, &policy)["ok"], true);
+        let old_generation = bindings.lock().unwrap().generation_of("s1").unwrap();
+        let taken = ask(json!({ "v": 1, "collect": {} }), Some(&first), &bindings, &policy);
+        assert_eq!(taken["messages"][0]["text"], "OWN-ASK", "premise: taken by the first process");
+        dead.lock().unwrap().push(40);
+        let resumed = peer(62, 60, "claude");
+        assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s1" } }), Some(&resumed), &bindings, &policy)["ok"], true);
+        let new_generation = bindings.lock().unwrap().generation_of("s1").unwrap();
+        assert_ne!(new_generation, old_generation, "premise: a new process is a new generation");
+        let handed = ask(json!({ "v": 1, "collect": {} }), Some(&resumed), &bindings, &policy);
+        assert_eq!(handed["redelivered"], true, "premise: the held batch, not a fresh collect: {handed}");
+        assert_eq!(handed["messages"], json!([{ "room": "s1", "seq": 1, "replyTo": "sender-1", "text": "OWN-ASK" }]), "its own mail, sender kept: {handed}");
+        assert_eq!(handed["memberKey"], derive_member_key(VECTOR_SECRET, "s1", new_generation).as_str(), "the new process's key: {handed}");
+        assert_eq!(handed["room"], Value::Null, "no room the new process may no longer be in: {handed}");
+        assert_eq!(handed["members"], json!([]), "nor its roster: {handed}");
+        for key in ["roomInstance", "rules", "watching", "onWatch", "roster"] {
+            assert!(handed.get(key).is_none(), "{key} is the dead process's view: {handed}");
+        }
+    }
+
     #[test]
     fn collects_in_flight_count_against_the_cap_on_held_batches() {
         let mut table = Bindings::default();
@@ -2538,6 +2659,7 @@ mod tests {
             chain_holds: Arc::new(|_| true),
             collect: Arc::new(|_: &str, _, _| panic!("the bridge must not be asked past the cap")),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "another" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2664,6 +2786,7 @@ mod tests {
             chain_holds: Arc::new(|_| true),
             collect: Arc::new(|_: &str, _, _| panic!("the bridge must not be asked past the cap")),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "another" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2687,6 +2810,7 @@ mod tests {
             alive: Arc::new(|_| true),
             chain_holds: Arc::new(|_| true),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
             collect: Arc::new({
                 let drained = drained.clone();
                 move |_, _, _| {
@@ -2752,6 +2876,7 @@ mod tests {
             chain_holds: Arc::new(|_| true),
             collect: Arc::new(|_, _, _| Ok(json!({ "ok": true }))),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let claude = peer(42, 40, "claude");
         assert_eq!(ask(json!({ "v": 1, "bind": { "conversationId": "s" } }), Some(&claude), &bindings, &policy)["ok"], true);
@@ -2783,6 +2908,7 @@ mod tests {
             chain_holds: Arc::new(platform::chain_holds),
             collect: Arc::new(|session: &str, _, _| Ok(json!({ "ok": true, "messages": [], "askedFor": session }))),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         state.start(path.clone(), policy).unwrap();
 
@@ -2942,6 +3068,7 @@ mod tests {
             chain_holds: Arc::new(|_| true),
             collect: Arc::new(|_, _, _| Ok(json!({ "ok": true }))),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
 
         // Codex's fixture: the socket is moved away and a regular file is put in its place.
@@ -2991,6 +3118,7 @@ mod tests {
             chain_holds: Arc::new(|_| true),
             collect: Arc::new(|_, _, _| Ok(json!({ "ok": true }))),
             report_bound: Arc::new(|_, _| Ok(())),
+            member_key_secret: None,
         };
         let refused = state.start(dir.join("broker").join("broker.sock"), policy);
         assert!(matches!(refused, Err(ref message) if message.contains("not a directory")), "{refused:?}");

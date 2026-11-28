@@ -30,7 +30,7 @@ import { createServer } from "node:http";
 import { homedir, loadavg } from "node:os";
 import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 
 const PROTOCOL_VERSION = 2;
 const DEFAULT_PORT = 47621;
@@ -2190,6 +2190,13 @@ export const syncCodeChar = () => {
   }
 };
 
+/** #403 R2: the member key, the one formula broker.rs `derive_member_key` also computes. */
+export function deriveMemberKey(secret, session, generation) {
+  return createHmac("sha256", Buffer.from(secret, "ascii"))
+    .update(`gyredeck-member-key/v1\0${session}\0${generation}`)
+    .digest("hex");
+}
+
 function matchesIngestToken(expected, value) {
   if (typeof value !== "string") return false;
   const provided = Buffer.from(value);
@@ -4253,8 +4260,8 @@ function startBridge(config) {
    * ever told outside one still learns of the helper. Kept on the membership, so leaving
    * and coming back is a new confirmation, told again.
    *
-   * The member's key is the session's own (#403, `sessionKeys`), minted at its first delivery
-   * the broker vouches for and kept across joining and leaving, so nothing is minted here.
+   * The member's key is the session's own (#403, `memberKeyFor`), derived from the broker's
+   * binding and the same across joining and leaving, so nothing is minted here.
    *
    * And when the process it was let in from is recorded (#332): the generation of the
    * session's live broker binding, or none when the broker has not bound it. A later
@@ -5969,7 +5976,7 @@ function startBridge(config) {
   const describeInbox = (messages, sync, as, missed = [], vouched = false, markRoster = false) => ({
     messages,
     // Handed only to the read the broker vouched for, to every session alike (#403 F2).
-    ...(vouched && sessionKeyFor(as) ? { memberKey: sessionKeys.get(as) } : {}),
+    ...(vouched && memberKeyFor(as) ? { memberKey: memberKeyFor(as) } : {}),
     // Only when something was actually lost. An empty field on every answer is noise
     // that teaches readers to skip the one time it matters.
     ...(missed.length > 0
@@ -6157,9 +6164,8 @@ function startBridge(config) {
   const noteBindingGeneration = (conversationId, generation) => {
     const seen = brokerGeneration.get(conversationId);
     if (seen !== undefined && generation <= seen) return;
+    // A new generation is a new key (`memberKeyFor`): the old process's key stops opening anything.
     brokerGeneration.set(conversationId, generation);
-    // A new process of a session this bridge already knew: the key the old one was handed dies.
-    if (seen !== undefined) sessionKeys.delete(conversationId);
     const sync = syncRoomFor(conversationId);
     const member = sync?.room.members.get(conversationId);
     if (!member || member.relay === true || member.boundGeneration === generation) return;
@@ -6170,7 +6176,6 @@ function startBridge(config) {
   const shutOutNewProcess = (name, room, conversationId) => {
     const member = room.members.get(conversationId);
     member.confirmed = false;
-    sessionKeys.delete(conversationId);
     member.toldUnconfirmed = false;
     member.heldThroughSeq = null;
     // A watch opened by the old process carries the old key and would go on reading.
@@ -6295,27 +6300,30 @@ function startBridge(config) {
   };
 
   /**
-   * Every session's own key (#274, #403 F2), in `x-gyredeck-member`: one store for a room
-   * member and a session in no room, so a key handed before joining still works after, and
-   * leaving takes nothing away. Minted at the session's first delivery the broker vouches for,
-   * the one read that knows which process asks, and never for the relay, which reads by the
-   * app's word. It dies when a new process takes the session (#332). Capped by refusing to
-   * mint, never by dropping a key a session holds: a session past the cap is handed none.
+   * Every session's own key (#274, #403), in `x-gyredeck-member`: the same for a room member
+   * and a session in no room, so a key handed before joining still works after, and leaving
+   * takes nothing away. Derived, never stored (#403 R2): HMAC-SHA256 keyed by the broker
+   * secret over the session and the generation of its broker binding, so the broker stamps
+   * the same key on a batch it hands back without asking the bridge, and a respawned bridge
+   * given the same secret and ledger recomputes it. A new process (#332) is a new generation
+   * and so a new key; a new app run is a new secret. Never the relay, which reads by the
+   * app's word, and never without a broker secret.
+   * `deriveMemberKey` in broker.rs computes the same; a pinned vector in both suites holds
+   * them together.
    */
   const MEMBER_KEY_HEADER = "x-gyredeck-member";
   const MEMBER_KEY_HINT =
     "A post in a session's name, and a read in a room member's name, takes that session's own key in" +
     " x-gyredeck-member. The key arrives with this session's own deliveries, written into the commands they" +
     " hand you; a session the Gyredeck broker cannot vouch for is never given one.";
-  const sessionKeys = new Map();
-  const sessionKeyFor = (as) => {
-    if (!sessionKeys.has(as) && typeof as === "string" && MAIL_ROOM_NAME.test(as) && !isRelayMember(as) && sessionKeys.size < BROKER_BOUND_MAX) {
-      sessionKeys.set(as, randomBytes(32).toString("hex"));
-    }
-    return sessionKeys.get(as) ?? null;
+  const memberKeyFor = (as) => {
+    if (brokerSecret === null || typeof as !== "string" || !MAIL_ROOM_NAME.test(as) || isRelayMember(as)) return null;
+    // 0 before the broker has reported a binding: the broker binds before it collects, so it
+    // never hands that key; it is the key of a vouched read with no binding behind it.
+    return deriveMemberKey(brokerSecret, as, brokerGeneration.get(as) ?? 0);
   };
   const holdsMemberKey = (as, req) => {
-    const key = typeof as === "string" ? sessionKeys.get(as) : undefined;
+    const key = memberKeyFor(as);
     return typeof key === "string" && matchesIngestToken(key, req?.headers?.[MEMBER_KEY_HEADER]);
   };
 

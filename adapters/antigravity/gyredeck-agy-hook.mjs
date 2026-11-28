@@ -393,11 +393,10 @@ const wellFormedCollect = (body) =>
  * answers in its own terminal, and once guessed a command that does not exist. The same
  * REPLY a prompt-time delivery carries, addressed to the last message that wants an answer.
  */
-// One reason for every delivery with no key, room or mailbox: the hook cannot tell which (#403 audit M1).
+// One reason for every delivery with no key, room or mailbox: it did not come through the broker (#403 R2).
 const NO_KEY_STEP =
   "The mail above can be read but not answered in this delivery: a post in your name takes your own key," +
-  " and this delivery carries none. Either it did not come through the Gyredeck broker, or it was held over" +
-  " from an earlier process of this session. A later delivery through the broker carries the key in its reply" +
+  " and this delivery carries none: it did not come through the Gyredeck broker. A later delivery through the broker carries the key in its reply" +
   " command; answer this mail then. If none comes, tell the person at this terminal; nothing you send by hand" +
   " without the key would be accepted.";
 
@@ -637,8 +636,7 @@ const replyInstruction = (endpoint, self, replyRooms, answering = null, label = 
   // A plain mailbox takes the machine token and, for a post in this session's name, its own
   // key (#403 F2), which only the broker hands over: a TCP read without it gets no command.
   if (!(typeof memberKey === "string" && /^[a-f0-9]{64}$/.test(memberKey))) {
-    // No key: either not through the broker, or held over from an earlier process of this
-    // session; the hook cannot tell which (#403 audit M1).
+    // No key: not through the broker, which stamps every batch it hands (#403 R2).
     return { ephemeralMessage: NO_KEY_STEP };
   }
   const command =

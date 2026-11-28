@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { deriveMemberKey } from "../adapters/bridge/gyredeck-bridge.mjs";
 
 /**
  * A read in a member's name takes that member's own key (#274). The room's password is
@@ -26,7 +27,7 @@ const freePort = async () => {
   return port;
 };
 
-const startBridge = async () => {
+const startBridge = async ({ secret = APP_WORD, ledger = [] } = {}) => {
   const home = await mkdtemp(join(tmpdir(), "gyredeck-key-"));
   await mkdir(join(home, ...CONFIG_DIR), { recursive: true });
   const port = await freePort();
@@ -37,7 +38,7 @@ const startBridge = async () => {
     ["adapters/bridge/gyredeck-bridge.mjs", "--port", String(port), "--host", "127.0.0.1", "--parent-stdio", "--broker-handshake"],
     { cwd: repoRoot, env: { ...process.env, HOME: home, GYREDECK_NO_AGENT_SPAWN: "1" }, stdio: ["pipe", "pipe", "pipe"] },
   );
-  bridge.stdin.write(`broker-secret ${APP_WORD}\nbroker-ready\n`);
+  bridge.stdin.write(`broker-secret ${secret}\n${ledger.map((line) => `broker-bound ${line}\n`).join("")}broker-ready\n`);
   bridge.stderr.on("data", (chunk) => { log.stderr += chunk; });
   bridge.stdout.on("data", (chunk) => { log.stdout += chunk; });
   const base = `http://127.0.0.1:${port}`;
@@ -49,7 +50,7 @@ const startBridge = async () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const token = (await readFile(join(home, ...CONFIG_DIR, "gyredeck.ingest-token"), "utf8")).trim();
-  const app = { "content-type": "application/json", "x-gyredeck-token": token, "x-gyredeck-broker": APP_WORD };
+  const app = { "content-type": "application/json", "x-gyredeck-token": token, "x-gyredeck-broker": secret };
   const call = async (method, path, body, headers = app) => {
     const response = await fetch(`${base}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined });
     return { status: response.status, body: await response.json(), text: null };
@@ -943,5 +944,48 @@ test("#403 F2 invariant 6: nothing a keyless reader can see carries a session's 
     }
   } finally {
     await h.stop();
+  }
+});
+
+// #403 R2: the key is derived, not stored — HMAC-SHA256(broker secret, "gyredeck-member-key/v1\0" +
+// session + "\0" + generation) — so the broker can stamp it on a batch it held, and a respawned
+// bridge given the same secret and ledger recomputes it.
+const VECTOR_SECRET = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+test("#403 R2 vector: the bridge derives the same key broker.rs pins for the same secret, session and generation", () => {
+  // apps/desktop/src-tauri/src/broker.rs the_member_key_matches_the_pinned_vector_the_bridge_suite_also_holds.
+  assert.equal(deriveMemberKey(VECTOR_SECRET, "vector-session-0001", 7), "3074d15e8e18cbf4e514d1888bf3cba55c27b1c6ad34f0cb824d3c2859c7913e");
+  assert.equal(deriveMemberKey(VECTOR_SECRET, "vector-session-0001", 8), "4959655343fac8c919f3edaf6f17255ad3a2bef148749527a0d6f0db7e18b5d9");
+  assert.equal(deriveMemberKey(VECTOR_SECRET, "vector-session-0002", 7), "8ded41c80625e95762fdfe82cdeb5cf5efba40123d47a9bcd008701a69756059");
+});
+
+test("#403 R2-S2: a key outlives a bridge respawn with the same secret and ledger, dies with a new process of the session, and with a new app run", async () => {
+  const toFounder = (h, text, key) => postAs(h, FOUNDER, LONER, text, { "x-gyredeck-token": h.token, "x-gyredeck-member": key });
+  const first = await startBridge();
+  let key;
+  try {
+    assert.equal((await first.call("POST", "/broker/bound", { conversationId: LONER, generation: 3 })).status, 200);
+    key = await keyOfSession(first, LONER);
+    assert.equal(key, deriveMemberKey(APP_WORD, LONER, 3), "the key the broker would stamp for generation 3");
+    assert.equal((await toFounder(first, "before the respawn", key)).status, 202, "premise: the key posts on the first bridge");
+  } finally {
+    await first.stop();
+  }
+  // The app respawns the bridge (a hang, a crash): same secret, the ledger with the generation.
+  const respawned = await startBridge({ ledger: [`${LONER} 3`] });
+  try {
+    const sent = await toFounder(respawned, "after the respawn", key);
+    assert.equal(sent.status, 202, `a command printed before the respawn still posts: ${sent.text}`);
+    assert.deepEqual(await landed(respawned, FOUNDER), [`${LONER}:after the respawn`], "and lands in the asker's mailbox");
+    assert.equal((await respawned.call("POST", "/broker/bound", { conversationId: LONER, generation: 4 })).status, 200);
+    assert.equal((await toFounder(respawned, "old process after a new one", key)).status, 403, "a new process of the session is a new key");
+  } finally {
+    await respawned.stop();
+  }
+  // A new app run mints a new secret: nothing from the last run opens anything.
+  const relaunched = await startBridge({ secret: "e7".repeat(32), ledger: [`${LONER} 3`] });
+  try {
+    assert.equal((await toFounder(relaunched, "after a relaunch", key)).status, 403, "the last run's key is refused");
+  } finally {
+    await relaunched.stop();
   }
 });

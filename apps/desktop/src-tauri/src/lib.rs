@@ -6794,7 +6794,7 @@ pub fn run() {
                         standalone_bridge::bridge_request_vouched("GET", &format!("/sync/rooms?as={session}"), None, &secret)
                     })
                 };
-                if let Err(error) = app.state::<broker::BrokerState>().start_default(collect, report_bound, confirm, use_approval, room_of) {
+                if let Err(error) = app.state::<broker::BrokerState>().start_default(collect, report_bound, confirm, use_approval, room_of, secret) {
                     eprintln!("Gyredeck mailbox broker is unavailable: {error}");
                 }
             }

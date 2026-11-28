@@ -338,6 +338,11 @@ pub(crate) enum ToChild {
     /// A room said quiet shows work again: the child disarms its prompt.
     #[serde(rename = "quiet_over")]
     QuietOver { room: String },
+    /// The agents of a connected room as the room shows them (#500): what `/mention` offers and
+    /// checks a pick against. `createdAt` names the instance, so the child never keeps one roster
+    /// for another instance of the code. Never the relay or a reserved voice.
+    #[serde(rename_all = "camelCase")]
+    Roster { room: String, created_at: Option<u64>, members: Vec<RosterMember> },
     /// The Mac is going to sleep, or is back (#318): the child words it, and says `powered`
     /// once Discord has it. `delayed`: a sleep notice not said before the sleep.
     #[serde(rename_all = "camelCase")]
@@ -350,6 +355,13 @@ pub(crate) enum ToChild {
         asleep: Option<u64>,
         delayed: bool,
     },
+}
+
+/// One agent in a [`ToChild::Roster`]: its conversation id and the name the room shows it by.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct RosterMember {
+    pub id: String,
+    pub name: String,
 }
 
 /// The child's stdin. One thread owns the pipe and pulls each line from the [`Hub`] only when
@@ -437,6 +449,9 @@ fn write_to_child(hub: Arc<Mutex<Hub>>, wake: Arc<Condvar>, writer: u64, shared:
 enum Out {
     Control(ToChild),
     Feed { room: String, feed: u64 },
+    /// The room's roster as it stands when written (#500): one per feed at most, however often
+    /// it changes before the child reads it (I18).
+    Roster { room: String, feed: u64 },
 }
 
 // ── what the child says ──
@@ -767,6 +782,9 @@ struct RoomFeed {
     word: String,
     /// The agents in the room, by conversation id: whose idleness makes it quiet (#205).
     agents: Vec<String>,
+    /// The same agents with the names the room shows, sorted, as last read (#500); `None`
+    /// until the first read, so that one is always told.
+    roster: Option<Vec<RosterMember>>,
     /// When this Connect began: only what is heard after it counts toward quiet.
     connected_at: Instant,
     quiet_said: bool,
@@ -847,6 +865,7 @@ impl RoomFeed {
             thread_id: None,
             word: String::new(),
             agents: Vec::new(),
+            roster: None,
             connected_at: Instant::now(),
             quiet_said: false,
             approvals: HashMap::new(),
@@ -1098,6 +1117,20 @@ impl Hub {
         self.wake.notify_all();
     }
 
+    /// Tell the current child this feed's roster, read when it is written. Ahead of the feed's
+    /// lines still to hand, after its connect; never twice for one feed (#500, I18).
+    fn queue_roster(&mut self, room: &str, feed: u64) {
+        if self.channel.is_none() || self.outbox.iter().any(|out| matches!(out, Out::Roster { room: queued, feed: id } if queued == room && *id == feed)) {
+            return;
+        }
+        let entry = Out::Roster { room: room.to_string(), feed };
+        match self.outbox.iter().position(|out| matches!(out, Out::Feed { room: queued, feed: id } if queued == room && *id == feed)) {
+            Some(at) => self.outbox.insert(at, entry),
+            None => self.outbox.push_back(entry),
+        }
+        self.wake.notify_all();
+    }
+
     fn feed_mut(&mut self, room: &str, id: u64) -> Option<&mut RoomFeed> {
         if let Some(feed) = self.rooms.get_mut(room).filter(|feed| feed.id == id) {
             return Some(feed);
@@ -1110,6 +1143,15 @@ impl Hub {
         loop {
             let message = match self.outbox.pop_front()? {
                 Out::Control(message) => message,
+                Out::Roster { room, feed } => {
+                    let Some(entry) = self.rooms.get(&room).filter(|entry| entry.id == feed) else {
+                        continue;
+                    };
+                    let Some(members) = entry.roster.clone() else {
+                        continue;
+                    };
+                    ToChild::Roster { created_at: entry.created_at, room, members }
+                }
                 Out::Feed { room, feed } => {
                     let let_go = self.let_go.load(Ordering::SeqCst);
                     let Some(entry) = self.feed_mut(&room, feed) else {
@@ -1177,6 +1219,10 @@ impl Hub {
         }
         for (room, feed) in &self.rooms {
             plan.push(Out::Control(self.connect_line(room, feed, true)));
+            // A new child knows no roster: it is told the one held, with no change needed (#500).
+            if feed.roster.is_some() {
+                plan.push(Out::Roster { room: room.clone(), feed: feed.id });
+            }
             plan.push(Out::Feed { room: room.clone(), feed: feed.id });
             // What the last child was told may have been lost with it, and `send` drops lines
             // while no child is attached: say where the spell stands now (#205 r3).
@@ -1299,11 +1345,23 @@ impl Hub {
         Ok(id)
     }
 
-    /// The agents of a connected room, from a roster read: whose idleness makes it quiet.
+    /// The agents of a connected room, from a roster read: whose idleness makes it quiet, and
+    /// what the child offers `/mention`, told again only when an id or a shown name changed (#500).
     fn set_agents(&mut self, room: &str, roster: &Roster) {
-        if let Some(feed) = self.rooms.get_mut(room) {
-            feed.agents = roster.members.iter().map(|entry| entry.id.clone()).filter(|id| is_agent(room, id)).collect();
+        let Some(feed) = self.rooms.get_mut(room) else {
+            return;
+        };
+        feed.agents = roster.members.iter().map(|entry| entry.id.clone()).filter(|id| is_agent(room, id)).collect();
+        let mut members: Vec<RosterMember> =
+            roster.members.iter().filter(|entry| is_agent(room, &entry.id)).map(|entry| RosterMember { id: entry.id.clone(), name: entry.shown.clone() }).collect();
+        members.sort();
+        members.dedup();
+        if feed.roster.as_ref() == Some(&members) {
+            return;
         }
+        feed.roster = Some(members);
+        let id = feed.id;
+        self.queue_roster(room, id);
     }
 
     fn note_presence(&mut self, conversation_id: &str, event: &str, at: Instant) {

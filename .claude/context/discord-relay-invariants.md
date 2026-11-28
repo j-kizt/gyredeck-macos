@@ -274,6 +274,8 @@ The events route, for a relay watcher only, writes `event: dropped\ndata: {"drop
 | child → Rust | `closed` | `id` |
 | child → Rust | `error` | codes `readback_unavailable` |
 | child → Rust | `commands` | new (#454): where setting up the slash commands stands when the first try fails — `code` `commands_unregistered` while a network failure is retried, `missing_permission`/`internal` once a refusal ends the retries, no code once they are set up. Rust keeps it in `commands_error`, apart from `error`, shown only while `error` is empty; `ready` never touches it, the next `commands`, a new child or a forgotten child replaces it |
+| Rust → child | `roster` | new (#500): `{t:"roster", room, createdAt, members:[{id, name}]}` — the room's agents (never the relay or a reserved sender) by conversation id and shown name, sorted. Written after the room's `connect`, again only when that set of (id, name) changes, and to every newly attached child for each room it holds one for. At most one pending per room in the outbox, read when written (I18). The child keeps it only for the instance it follows now (`createdAt`), and answers `/mention`'s autocomplete from it at once |
+| child → Rust | `say` | (#500) a `/mention` is a say like a post's: `kind:"ask"`, `to` the conversation id or `everyone`, keyed by the id of the command's own public reply (the bridge's `discordMessageId` dedupe needs a Discord message id; the interaction has none). Its receipt edits that reply (`✓ In the room · seq <n>`) instead of 📨; a later refusal is a public reply to it, naming the member, never the id |
 | bridge → Rust | SSE | `event: dropped` |
 | bridge → Rust | `/sync/rooms` | `seq` (already sent, `br:4418`) |
 

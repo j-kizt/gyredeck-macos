@@ -52,6 +52,11 @@ async function guarded(fn) {
   }
 }
 
+// Discord's option types, as numbers (#500).
+const STRING_OPTION = 3;
+const ATTACHMENT_OPTION = 11;
+const fileOrder = (name) => (name === "file" ? 1 : Number(/^file(\d+)$/.exec(name)?.[1] ?? Infinity));
+
 /** Archived pages looked through for a room's post; posts go after 30 days, so this is far. */
 export const FIND_PAGES_MAX = 50;
 /** First messages read by a marker-only search, newest post first (#305). */
@@ -173,20 +178,40 @@ export function createDiscordJs({ makeClient = (options) => new Client(options) 
         });
       });
       client.on(Events.InteractionCreate, (i) => {
+        // The entries a command option offers while it is typed (#500): answered at once or
+        // never, since Discord waits 3 s; a late or second answer is Discord's to refuse.
+        if (i.isAutocomplete?.()) {
+          const focused = i.options?.getFocused?.(true);
+          events.emit("autocomplete", {
+            name: i.commandName,
+            userId: i.user?.id,
+            channelId: i.channelId,
+            focused: { name: focused?.name ?? null, value: String(focused?.value ?? "") },
+            respond: (choices) => guarded(() => i.respond(choices)),
+          });
+          return;
+        }
         if (!i.isChatInputCommand?.()) return;
+        const data = i.options?.data ?? [];
         events.emit("command", {
           name: i.commandName,
           userId: i.user?.id,
           channelId: i.channelId,
           dm: !i.guildId,
           inThread: i.channel?.isThread?.() === true,
+          // The text options as given (#500), and the files in the order of their options:
+          // `file`, then `file2` … `file10`.
+          options: Object.fromEntries(data.filter((o) => o.type === STRING_OPTION).map((o) => [o.name, String(o.value ?? "")])),
+          attachments: data
+            .filter((o) => o.type === ATTACHMENT_OPTION && o.attachment)
+            .sort((a, b) => fileOrder(a.name) - fileOrder(b.name))
+            .map((o) => ({ url: o.attachment.url, name: o.attachment.name, size: o.attachment.size })),
           // An answer that takes the app a moment (#206): shown only to the asker at once,
           // filled in when it is known.
           defer: ({ ephemeral }) => guarded(() => i.deferReply(ephemeral ? { flags: MessageFlags.Ephemeral } : {})),
           edit: ({ content, allowedMentions }) => guarded(() => i.editReply({ content, allowedMentions })),
-          reply: ({ content, ephemeral }) =>
+          reply: ({ content, ephemeral, allowedMentions = { parse: [] } }) =>
             guarded(async () => {
-              const allowedMentions = { parse: [] };
               if (ephemeral) {
                 await i.reply({ content, allowedMentions, flags: MessageFlags.Ephemeral });
                 return null;
@@ -374,11 +399,11 @@ export function createDiscordJs({ makeClient = (options) => new Client(options) 
       }),
 
     // Rewrite the bot's own message, e.g. a prompt that no longer works (#205).
-    botEdit: ({ channelId, messageId, content }) =>
+    botEdit: ({ channelId, messageId, content, allowedMentions = { parse: [] } }) =>
       guarded(async () => {
         const ch = await client.channels.fetch(channelId);
         if (!ch?.messages) throw kindError("missing", "channel gone");
-        await ch.messages.edit(messageId, { content, allowedMentions: { parse: [] } });
+        await ch.messages.edit(messageId, { content, allowedMentions });
       }),
 
     react: ({ threadId, messageId, emoji }) =>

@@ -46,6 +46,8 @@ GYREDECK_BROKER_LIVE_PID=<pid of a running claude or agy> GYREDECK_BROKER_LIVE_N
 
 The menu-bar window, tray toggle, terminal focus, notifications, and real event streams must be validated in the installed/native app — the browser demo is only for layout and interaction checks.
 
+Discord's `/mention` (#500) is tested against the fake Discord only: its autocomplete, the public reply and the reply's receipt edit must be tried once in a real guild after the commands register (a new command can take a minute to show).
+
 ## Architecture
 
 Data flow: agent hooks → adapter `.mjs` → `POST /ingest` → local bridge (`127.0.0.1:47621`) → SSE `/events` → Tauri menu-bar window. See [`architecture.md`](architecture.md) for the full breakdown, [`event-protocol.md`](event-protocol.md) for the wire format, and [`presence-model.md`](presence-model.md) for the state model. Local state lives under `~/.config/gyredeck/`.

@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ChannelType, Collection, DiscordAPIError, DiscordjsErrorCodes } from "discord.js";
-import { COMMANDS, createConnector, FILE_FETCH_MS, FILE_MAX_BYTES, fileKind, parseAddress, MESSAGE_LIMIT, readHeld, RETENTION_MS, ROOM_FILES_MAX_BYTES, ROOM_INCOMING, roomFilesBytes } from "../adapters/discord/connector.mjs";
+import { CHOICES_MAX, COMMANDS, createConnector, cutText, ECHO_MAX, FILE_FETCH_MS, MENTION_EMPTY, MENTION_NOT_OWNER, MENTION_NOT_POST, mentionEcho, mentionGone, mentionTaken, FILE_MAX_BYTES, fileKind, parseAddress, MESSAGE_LIMIT, readHeld, RETENTION_MS, ROOM_FILES_MAX_BYTES, ROOM_INCOMING, roomFilesBytes, SEEN_MAX } from "../adapters/discord/connector.mjs";
 import { loadState, saveState } from "../adapters/discord/state.mjs";
 import { fileKind as bridgeFileKind, ROOM_FILES_MAX_BYTES as BRIDGE_ROOM_FILES_MAX_BYTES, ROOM_INCOMING as BRIDGE_ROOM_INCOMING, roomFilesBytes as bridgeRoomFilesBytes } from "../adapters/bridge/gyredeck-bridge.mjs";
 import { createDiscordJs, FIND_PAGES_MAX, FIND_STARTERS_MAX } from "../adapters/discord/discord-js.mjs";
@@ -4460,4 +4460,472 @@ test("#396 /usage is registered for the server and a DM; an app that never answe
   await flush();
   assert.deepEqual(refused.edits.map((e) => e.content), ["No Discord account is paired with Gyredeck, so no usage was shown"]);
   await c.close();
+});
+
+// ── #500: /mention ──
+
+// Conversation ids as the bridge mints them: long, with digits, never shown as a name.
+const GYRE = { id: "c0nv-gyre-1a2b3c4d5e", name: "Claude Code / Gyre" };
+const CODEX = { id: "c0nv-codex-9z8y7x6w5v", name: "Codex / Gyre Audit" };
+const rosterOf = (c, members, { room = "sync-abcd", createdAt = 1 } = {}) => c.handle({ t: "roster", room, createdAt, members });
+
+async function mentionRoom(opts = {}) {
+  const b = await ownerRoom(opts);
+  rosterOf(b.c, opts.roster ?? [GYRE, CODEX]);
+  return b;
+}
+
+function mention(fake, channelId, { session = GYRE.id, message = "look at this", attachments = [], userId = OWNER } = {}) {
+  fake.command({ name: "mention", userId, channelId, options: { session, ...(message != null ? { message } : {}) }, attachments });
+}
+
+const shown = (fake) => fake.replies.filter((r) => !r.ephemeral);
+
+// A refusal is the asker's alone: one ephemeral answer, nothing in the post, nothing said.
+async function refusedOnly(b, content) {
+  await flush();
+  assert.deepEqual(b.fake.replies.map((r) => [r.content, r.ephemeral]), [[content, true]]);
+  assert.deepEqual(shown(b.fake), [], "nothing public");
+  assert.deepEqual(b.of("say"), [], "nothing said");
+  b.fake.replies.length = 0;
+}
+
+async function choices(fake, channelId, value = "", userId = OWNER) {
+  const asked = fake.autocomplete({ userId, channelId, focused: { name: "session", value } });
+  await flush();
+  return asked.choices;
+}
+
+test("#500 /mention is the last command, its options as decided, and the retry copy names it", async () => {
+  assert.equal(COMMANDS[0].name, "disconnect");
+  const m = COMMANDS.at(-1);
+  assert.equal(m.name, "mention");
+  assert.equal(m.description, "Send a message or files to one member of this room");
+  assert.equal("dm" in m, false, "guild only");
+  assert.deepEqual(m.options.map((o) => [o.type, o.name, Boolean(o.required), Boolean(o.autocomplete)]), [
+    [3, "session", true, true],
+    [3, "message", false, false],
+    ...["file", "file2", "file3", "file4", "file5", "file6", "file7", "file8", "file9", "file10"].map((n) => [11, n, false, false]),
+  ]);
+  assert.equal(m.options[0].description, "Who it is for — pick from the room's members");
+  assert.equal(m.options[1].description, "What to say");
+  assert.ok(m.options.slice(2).every((o) => o.description === "A file to send (10 MB, image, PDF or text)"));
+  const fake = createFakeDiscord();
+  fake.gate = async (op) => {
+    if (op === "registerCommands") throw kindError("network", "Connect Timeout Error");
+  };
+  const { c, of } = await boot({ fake });
+  assert.equal(of("commands")[0].message, "Could not register /disconnect, /status, /usage and /mention yet; retrying.");
+  await c.close();
+});
+
+test("#500 the roster line the app writes is the one the child reads", async () => {
+  const line = JSON.parse(readFileSync(join(here, "discord/roster-line.json"), "utf8"));
+  const b = await boot({ ownerId: OWNER });
+  b.c.handle({ t: "connect", room: line.room, members: [], createdAt: line.createdAt });
+  await flush();
+  const threadId = b.of("connected").at(-1).threadId;
+  b.c.handle(line);
+  assert.deepEqual(await choices(b.fake, threadId), [...line.members.map((m) => ({ name: m.name, value: m.id })), { name: "everyone", value: "everyone" }]);
+  assert.deepEqual(b.of("error"), []);
+  await b.c.close();
+});
+
+test("#500 autocomplete answers nobody but the owner with an empty list", async () => {
+  const { c, fake, threadId } = await mentionRoom();
+  assert.ok((await choices(fake, threadId)).length > 0, "premise: the owner is offered members");
+  assert.deepEqual(await choices(fake, threadId, "", "U-STRANGER"), []);
+  const asked = fake.autocomplete({ userId: OWNER, channelId: threadId, name: "status", focused: { name: "session", value: "" } });
+  await flush();
+  assert.deepEqual(asked.choices, [], "another command's option gets nothing");
+  await c.close();
+});
+
+test("#500 autocomplete with no roster yet answers an empty list at once, and never asks the app", async () => {
+  const { c, fake, threadId, lines } = await ownerRoom();
+  const before = lines.length;
+  assert.deepEqual(await choices(fake, threadId), []);
+  assert.equal(lines.length, before, "nothing sent to the app");
+  await c.close();
+});
+
+test("#500 autocomplete lists the post's room members and everyone, filtered by the typed text", async () => {
+  const { c, fake, of, threadId } = await mentionRoom();
+  c.handle({ t: "connect", room: "sync-efgh", members: [], createdAt: 1 });
+  await flush();
+  const other = of("connected").at(-1).threadId;
+  assert.notEqual(other, threadId, "premise: two posts");
+  const long = "N".repeat(120);
+  const many = Array.from({ length: 30 }, (_, i) => ({ id: `c0nv-many-${String(i).padStart(10, "0")}`, name: i === 0 ? long : `Agent ${i}` }));
+  rosterOf(c, many, { room: "sync-efgh" });
+  assert.deepEqual(await choices(fake, threadId), [{ name: GYRE.name, value: GYRE.id }, { name: CODEX.name, value: CODEX.id }, { name: "everyone", value: "everyone" }]);
+  assert.deepEqual(await choices(fake, threadId, "gy"), await choices(fake, threadId, "GY"), "any case");
+  assert.deepEqual((await choices(fake, threadId, "AUDIT")).map((e) => e.value), [CODEX.id]);
+  const there = await choices(fake, other);
+  assert.equal(there.length, CHOICES_MAX, "at most 25");
+  assert.ok(there.every((e) => e.value !== GYRE.id && e.value !== CODEX.id), "only that post's room");
+  assert.equal(there[0].value, many[0].id);
+  assert.ok(there[0].name.length <= 100 && there[0].name.endsWith("…"), "a long name is cut to 100");
+  await c.close();
+});
+
+test("#500 a member who left is no longer offered once the app says so", async () => {
+  const { c, fake, threadId } = await mentionRoom();
+  rosterOf(c, [GYRE]);
+  assert.deepEqual((await choices(fake, threadId)).map((e) => e.value), [GYRE.id, "everyone"]);
+  await c.close();
+});
+
+test("#500 a roster for an older instance of the room is not used", async () => {
+  const { c, fake, of } = await mentionRoom();
+  c.handle({ t: "connect", room: "sync-abcd", members: [], createdAt: 2 });
+  await flush();
+  const now = of("connected").at(-1).threadId;
+  assert.deepEqual(await choices(fake, now), [], "the earlier instance's roster is forgotten");
+  rosterOf(c, [GYRE], { createdAt: 1 });
+  assert.deepEqual(await choices(fake, now), [], "a late roster of the earlier instance is dropped");
+  mention(fake, now, { session: GYRE.id });
+  await flush();
+  assert.deepEqual(of("say"), [], "nor used at send");
+  rosterOf(c, [CODEX], { createdAt: 2 });
+  assert.deepEqual((await choices(fake, now)).map((e) => e.value), [CODEX.id, "everyone"]);
+  await c.close();
+});
+
+test("#500 /mention from anyone but the owner is refused, ephemeral, and nothing is said", async () => {
+  const net = fakeCdn({ [cdn("a.png")]: PNG });
+  const b = await mentionRoom({ fetchFile: net.fetchFile });
+  mention(b.fake, b.threadId, { userId: "U-STRANGER", attachments: [attach("a.png", PNG.length)] });
+  await refusedOnly(b, MENTION_NOT_OWNER);
+  assert.deepEqual(net.calls, [], "nothing downloaded");
+  await b.c.close();
+  const none = await boot({ ownerId: null });
+  none.c.handle({ t: "connect", room: "sync-abcd", members: [], createdAt: 1 });
+  await flush();
+  const t = none.of("connected").at(-1).threadId;
+  rosterOf(none.c, [GYRE]);
+  mention(none.fake, t, { userId: OWNER });
+  await refusedOnly(none, MENTION_NOT_OWNER);
+  assert.deepEqual(await choices(none.fake, t), [], "no owner paired: nobody is offered anything");
+  await none.c.close();
+});
+
+test("#500 /mention outside a connected room's current post is refused", async () => {
+  const b = await mentionRoom();
+  mention(b.fake, "C-GENERAL");
+  await refusedOnly(b, MENTION_NOT_POST);
+  const old = b.threadId;
+  b.c.handle({ t: "connect", room: "sync-abcd", members: [], createdAt: 2 });
+  await flush();
+  rosterOf(b.c, [GYRE], { createdAt: 2 });
+  mention(b.fake, old);
+  await refusedOnly(b, MENTION_NOT_POST);
+  assert.deepEqual(await choices(b.fake, old), [], "an old post offers nothing");
+  await b.c.close();
+});
+
+test("#500 a session not in the room now is refused at send and nothing is said", async () => {
+  const b = await mentionRoom();
+  mention(b.fake, b.threadId, { session: "Nobody" });
+  await refusedOnly(b, mentionGone("Nobody"));
+  mention(b.fake, b.threadId, { session: "c0nv-never-0000000000" });
+  await refusedOnly(b, mentionGone("that member"));
+  rosterOf(b.c, [GYRE]);
+  mention(b.fake, b.threadId, { session: CODEX.id });
+  await refusedOnly(b, mentionGone(CODEX.name));
+  await b.c.close();
+});
+
+test("#500 a member who rejoined under the same name is a new session; the old pick is refused", async () => {
+  const b = await mentionRoom({ roster: [{ id: "c0nv-old-0000000001", name: "Gyre" }] });
+  rosterOf(b.c, [{ id: "c0nv-new-0000000002", name: "Gyre" }]);
+  mention(b.fake, b.threadId, { session: "c0nv-old-0000000001" });
+  await refusedOnly(b, mentionGone("Gyre"));
+  mention(b.fake, b.threadId, { session: "  gYRE " });
+  await flush();
+  assert.equal(b.of("say").at(-1).to, "c0nv-new-0000000002", "a typed name goes to whoever holds it now");
+  await b.c.close();
+});
+
+test("#500 a typed shown name of one member is sent to that member, and everyone to everyone", async () => {
+  const b = await mentionRoom();
+  mention(b.fake, b.threadId, { session: "codex / gyre audit" });
+  await flush();
+  assert.deepEqual([b.of("say").at(-1).to, shown(b.fake).at(-1).content], [CODEX.id, `→ ${CODEX.name} · ask\nlook at this`]);
+  mention(b.fake, b.threadId, { session: "everyone", message: "all of you" });
+  await flush();
+  assert.deepEqual([b.of("say").at(-1).kind, b.of("say").at(-1).to, shown(b.fake).at(-1).content], ["ask", "everyone", "→ everyone · ask\nall of you"]);
+  await b.c.close();
+});
+
+test("#500 with neither a message nor a file it says so and sends nothing", async () => {
+  const b = await mentionRoom();
+  mention(b.fake, b.threadId, { message: "   " });
+  await refusedOnly(b, MENTION_EMPTY);
+  mention(b.fake, b.threadId, { message: null });
+  await refusedOnly(b, MENTION_EMPTY);
+  await b.c.close();
+});
+
+test("#500 a mention reaches the room as an ask from the owner to that member, keyed by its own reply", async () => {
+  const { c, fake, of, threadId, statePath } = await mentionRoom();
+  mention(fake, threadId, { message: "  look at this  " });
+  await flush();
+  const [reply] = shown(fake);
+  assert.deepEqual([reply.content, reply.allowedMentions], [`→ ${GYRE.name} · ask\n  look at this  `, NO_MENTIONS], "the public echo pings nobody");
+  assert.match(reply.id, /^M\d+$/);
+  assert.deepEqual(of("say"), [{ t: "say", room: "sync-abcd", threadId, discordMessageId: reply.id, ownerId: OWNER, kind: "ask", to: GYRE.id, text: "  look at this  " }]);
+  assert.deepEqual(saved(statePath).saying.map((l) => [l.discordMessageId, l.mention?.name]), [[reply.id, GYRE.name]], "saved before it is sent, with what its receipt needs");
+  await c.close();
+});
+
+test("#500 a mention whose public reply fails says nothing", async () => {
+  const { c, fake, of, threadId } = await mentionRoom();
+  fake.after = async (op) => {
+    if (op === "reply") throw new Error("cut off on the way back");
+  };
+  mention(fake, threadId);
+  await flush();
+  assert.deepEqual(of("say"), []);
+  assert.equal(of("error").length, 1, "said once to the app");
+  await c.close();
+});
+
+test("#500 /mention files are checked and staged as a post's are", async () => {
+  const net = fakeCdn({ [cdn("shot.png")]: PNG });
+  const b = await mentionRoom({ fetchFile: net.fetchFile });
+  mention(b.fake, b.threadId, { message: null, attachments: [attach("big.png", FILE_MAX_BYTES + 1)] });
+  await refusedOnly(b, "Not sent: big.png is over 10 MB.");
+  mention(b.fake, b.threadId, { message: null, attachments: [{ url: "https://evil.example/a.png", name: "a.png", size: 3 }] });
+  await refusedOnly(b, "Not sent: a.png is not a file Discord holds.");
+  mention(b.fake, b.threadId, { message: null, attachments: Array.from({ length: 11 }, (_, i) => attach(`f${i}.png`, 1)) });
+  await refusedOnly(b, "Not sent: at most 10 files in one post.");
+  assert.deepEqual(net.calls, [], "nothing fetched for a refusal");
+  mention(b.fake, b.threadId, { message: null, attachments: [attach("shot.png", PNG.length)] });
+  await flush();
+  const [reply] = shown(b.fake);
+  assert.equal(reply.content, `→ ${GYRE.name} · ask\n(file: shot.png)`);
+  const path = join(stageDir(b.statePath), `${reply.id}-0-shot.png`);
+  assert.deepEqual(b.of("say"), [{ t: "say", room: "sync-abcd", threadId: b.threadId, discordMessageId: reply.id, ownerId: OWNER, kind: "ask", to: GYRE.id, text: "(file: shot.png)", files: [{ path, name: "shot.png", type: "image/png", size: PNG.length }] }]);
+  assert.deepEqual(readFileSync(path), PNG);
+  await b.c.close();
+});
+
+test("#500 a mention waits behind a post still taking its files", async () => {
+  const net = fakeCdn({ [cdn("a.png")]: PNG });
+  const gate = deferred();
+  const slow = async (url, init) => {
+    await gate.promise;
+    return net.fetchFile(url, init);
+  };
+  const { c, fake, of, threadId } = await mentionRoom({ fetchFile: slow });
+  fake.ownerSays({ channelId: threadId, authorId: OWNER, text: "first", attachments: [attach("a.png", PNG.length)] });
+  await flush();
+  mention(fake, threadId, { message: "second" });
+  await flush();
+  assert.deepEqual(of("say"), [], "the mention waits its turn");
+  gate.resolve();
+  await flush();
+  assert.deepEqual(of("say").map((s) => s.text), ["first", "second"]);
+  await c.close();
+});
+
+test("#500 a post written after a mention is heard after it, even while its reply is on the way", async () => {
+  const { c, fake, of, threadId } = await mentionRoom();
+  const held = deferred();
+  fake.gate = async (op, args) => {
+    if (op === "reply" && !args.ephemeral) await held.promise;
+  };
+  mention(fake, threadId, { message: "mentioned" });
+  fake.ownerSays({ channelId: threadId, authorId: OWNER, text: "after" });
+  await flush();
+  assert.deepEqual(of("say"), [], "the post waits for the mention ahead of it");
+  held.resolve();
+  await flush();
+  assert.deepEqual(of("say").map((s) => s.text), ["mentioned", "after"]);
+  await c.close();
+});
+
+test("#500 the receipt of a mention edits its reply, and a refusal answers it by name", async () => {
+  const { c, fake, of, threadId } = await mentionRoom();
+  mention(fake, threadId);
+  await flush();
+  const [reply] = shown(fake);
+  c.handle({ t: "said", discordMessageId: reply.id, ok: true, seq: 7 });
+  await flush();
+  assert.deepEqual(fake.edits, [{ channelId: threadId, messageId: reply.id, content: `${reply.content}\n${mentionTaken(7)}`, allowedMentions: NO_MENTIONS }]);
+  assert.equal(mentionTaken(7), "✓ In the room · seq 7");
+  assert.deepEqual(fake.reactions.filter((r) => r.messageId === reply.id), [], "no 📨 on a mention");
+
+  mention(fake, threadId, { session: CODEX.id, message: "gone soon" });
+  await flush();
+  const second = shown(fake).at(-1);
+  c.handle({ t: "said", discordMessageId: second.id, ok: false, error: `Not sent: ${CODEX.id} is not in this room.`, names: ["Claude Code / Gyre"] });
+  await flush();
+  const refusal = fake.bot.at(-1);
+  assert.deepEqual([refusal.replyTo, refusal.content], [second.id, mentionGone(CODEX.name)]);
+  assert.ok(!refusal.content.includes(CODEX.id), "never the raw id");
+
+  mention(fake, threadId, { message: "third" });
+  await flush();
+  const third = shown(fake).at(-1);
+  c.handle({ t: "said", discordMessageId: third.id, ok: false, error: `Not sent: the room refused a message to ${GYRE.id}.` });
+  await flush();
+  assert.deepEqual([fake.bot.at(-1).replyTo, fake.bot.at(-1).content], [third.id, `Not sent: the room refused a message to ${GYRE.name}.`]);
+  assert.equal(fake.edits.length, 1);
+  assert.deepEqual(of("say").length, 3);
+  await c.close();
+});
+
+test("#500 names kept for a refusal are bounded: past the bound the oldest is refused as that member, a newer one by name, never an id", async () => {
+  const { c, fake, threadId } = await mentionRoom({ roster: [] });
+  const m = (i) => ({ id: `conv${String(i).padStart(16, "0")}`, name: `Member ${i}` });
+  rosterOf(c, [m(0)]);
+  rosterOf(c, Array.from({ length: SEEN_MAX }, (_, i) => m(i + 1)));
+  rosterOf(c, [m(SEEN_MAX + 1)]);
+  mention(fake, threadId, { session: m(0).id });
+  await flush();
+  assert.equal(fake.replies.at(-1).content, mentionGone("that member"));
+  mention(fake, threadId, { session: m(2).id });
+  await flush();
+  assert.equal(fake.replies.at(-1).content, mentionGone(m(2).name));
+  assert.ok(fake.replies.every((r) => !r.content.includes("conv0")), "never an id");
+  await c.close();
+});
+
+test("#500 a mention's message is said as typed, its leading and trailing spaces and lines kept; only blank counts as none", async () => {
+  const { c, fake, of, threadId } = await mentionRoom();
+  const typed = "\n    indented code\n  second line  \n";
+  mention(fake, threadId, { message: typed });
+  await flush();
+  assert.equal(of("say").at(-1).text, typed);
+  mention(fake, threadId, { message: "   \n  " });
+  await flush();
+  assert.equal(fake.replies.at(-1).content, MENTION_EMPTY);
+  assert.equal(of("say").length, 1);
+  await c.close();
+});
+
+test("#500 a mention that lands clears needs you, as an owner's post does; one not yet landed or refused leaves it", async () => {
+  const { c, fake, threadId } = await mentionRoom();
+  c.handle(message("sync-abcd", 1, { senderId: "conv-gyre", to: "You", kind: "ask", toOwner: true, text: "which one?" }));
+  await flush();
+  const t = fake.threads.get(threadId);
+  assert.deepEqual(t.appliedTags, ["tag-open", "tag-needs-you"]);
+  mention(fake, threadId, { message: "the first" });
+  await flush();
+  const refused = shown(fake).at(-1);
+  assert.deepEqual(t.appliedTags, ["tag-open", "tag-needs-you"], "not landed yet");
+  c.handle({ t: "said", discordMessageId: refused.id, ok: false, error: "Not sent." });
+  await flush();
+  assert.deepEqual(t.appliedTags, ["tag-open", "tag-needs-you"], "refused");
+  mention(fake, threadId, { message: "the first" });
+  await flush();
+  c.handle({ t: "said", discordMessageId: shown(fake).at(-1).id, ok: true, seq: 2 });
+  await flush();
+  assert.deepEqual(t.appliedTags, ["tag-open"]);
+  await c.close();
+});
+
+test("#500 a pick refused after the roster changed or the child restarted never shows a raw id", async () => {
+  const { c, fake, of, threadId, statePath } = await mentionRoom();
+  for (const members of [[CODEX], [], [GYRE]]) rosterOf(c, members);
+  rosterOf(c, []);
+  mention(fake, threadId, { session: CODEX.id });
+  await refusedOnly({ fake, of }, mentionGone(CODEX.name));
+  await c.close();
+  const again = await boot({ ownerId: OWNER, statePath });
+  again.c.handle({ t: "connect", room: "sync-abcd", members: [], createdAt: 1 });
+  await flush();
+  rosterOf(again.c, []);
+  mention(again.fake, again.of("connected").at(-1).threadId, { session: CODEX.id });
+  await refusedOnly(again, mentionGone("that member"));
+  await again.c.close();
+});
+
+test("#500 the echo of a long message is cut to fit; the room gets the full text", async () => {
+  const { c, fake, of, threadId } = await mentionRoom();
+  const text = "x".repeat(4000);
+  mention(fake, threadId, { message: text });
+  await flush();
+  const [reply] = shown(fake);
+  assert.ok(reply.content.length <= ECHO_MAX && reply.content.endsWith("…"));
+  assert.ok(`${reply.content}\n${mentionTaken(99999999)}`.length <= MESSAGE_LIMIT, "room left for the receipt");
+  assert.equal(of("say")[0].text, text);
+  await c.close();
+});
+
+test("#500 ten files with long non-BMP names: the echo fits whole lines and says how many more, every file still goes", () => {
+  const names = Array.from({ length: 10 }, (_, i) => `${"😀".repeat(120)}${i}.png`);
+  const echo = mentionEcho("Codex", "hi", names);
+  assert.ok(echo.length <= ECHO_MAX, `${echo.length}`);
+  const lines = echo.split("\n");
+  assert.equal(lines[0], "→ Codex · ask");
+  assert.match(lines.at(-1), /^…and \d+ more files$/);
+  const listed = lines.filter((l) => l.startsWith("(file: "));
+  assert.ok(listed.every((l, i) => l === `(file: ${names[i]})`), "a file line is whole or absent");
+  assert.equal(listed.length + Number(/\d+/.exec(lines.at(-1))[0]), 10);
+});
+
+test("#500 a cut never splits a character", () => {
+  const face = "👩‍💻";
+  const cut = cutText(face.repeat(60), 100);
+  assert.ok(cut.length <= 100 && cut.endsWith("…"));
+  assert.equal(cut.slice(0, -1), face.repeat(Math.floor(99 / face.length)), "whole graphemes only");
+  assert.doesNotMatch(cut, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/, "no lone surrogate");
+  const echo = mentionEcho("X", "😀".repeat(1500));
+  assert.doesNotMatch(echo, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+});
+
+test("#500 @Name: text still addresses Name after the helper split", async () => {
+  const { c, fake, of, threadId } = await ownerRoom({ members: ["Codex"] });
+  const id = fake.ownerSays({ channelId: threadId, authorId: OWNER, text: "@Codex: please look" });
+  assert.deepEqual(of("say").at(-1), { t: "say", room: "sync-abcd", threadId, ownerId: OWNER, discordMessageId: id, kind: "ask", to: "Codex", text: "please look" });
+  c.handle({ t: "said", discordMessageId: id, ok: true, seq: 2 });
+  await flush();
+  assert.deepEqual(fake.reactions.map((r) => [r.messageId, r.emoji]), [[id, "📨"]]);
+  assert.deepEqual(fake.edits, []);
+  await c.close();
+});
+
+test("#500 discord.js adapter: autocomplete is answered through the interaction; a command carries its options and files in order", async () => {
+  const { discord, client } = await adapterWith(fakeForum({ tags: [] }));
+  const asked = [];
+  discord.on("autocomplete", (a) => asked.push(a));
+  const responded = [];
+  client.emit("interactionCreate", {
+    isAutocomplete: () => true,
+    commandName: "mention",
+    user: { id: OWNER },
+    channelId: "T9",
+    options: { getFocused: () => ({ name: "session", value: "gy" }) },
+    respond: async (list) => responded.push(list),
+  });
+  assert.deepEqual(asked.map((a) => [a.name, a.userId, a.channelId, a.focused]), [["mention", OWNER, "T9", { name: "session", value: "gy" }]]);
+  await asked[0].respond([{ name: "Gyre", value: "c1" }]);
+  assert.deepEqual(responded, [[{ name: "Gyre", value: "c1" }]]);
+  const commands = [];
+  discord.on("command", (x) => commands.push(x));
+  const file = (name) => ({ url: cdn(name), name, size: 1, contentType: "image/png" });
+  let sent = null;
+  client.emit("interactionCreate", {
+    isChatInputCommand: () => true,
+    commandName: "mention",
+    user: { id: OWNER },
+    channelId: "T9",
+    guildId: "G1",
+    channel: { isThread: () => true },
+    options: { data: [
+      { type: 11, name: "file10", attachment: file("j.png") },
+      { type: 3, name: "session", value: "c1" },
+      { type: 11, name: "file2", attachment: file("b.png") },
+      { type: 11, name: "file", attachment: file("a.png") },
+      { type: 3, name: "message", value: "hi" },
+    ] },
+    reply: async (body) => ((sent = body), { resource: { message: { id: "M7" } } }),
+  });
+  assert.deepEqual(commands[0].options, { session: "c1", message: "hi" });
+  assert.deepEqual(commands[0].attachments.map((a) => a.name), ["a.png", "b.png", "j.png"]);
+  assert.deepEqual(await commands[0].reply({ content: "x", ephemeral: false, allowedMentions: NO_MENTIONS }), { id: "M7" });
+  assert.deepEqual(sent.allowedMentions, NO_MENTIONS);
 });

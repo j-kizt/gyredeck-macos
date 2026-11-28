@@ -31,6 +31,9 @@ export const RELAYED_MAX = 500;
 export const POWERED_MAX = 64;
 export const SLEEP_TEXT = "💤 Mac is going to sleep";
 const SPOKEN_MAX = 500;
+/** Names of members an instance has shown, kept for a refusal's wording (#500). Bounded: past
+ * it the oldest name goes, and a pick of that member is refused as "that member" — never an id. */
+export const SEEN_MAX = 500;
 export const EDIT_NOTE = "Edits are not sent to the room; send a new message.";
 export const OWNER_VOICE = "gyredeck-owner-discord";
 // A room's heavy-run notice, as the app hands it over (#436): accounted for, never posted.
@@ -49,7 +52,63 @@ export const COMMANDS = [
   { name: "status", description: "Who is in this room and how far they have got; outside a post, every room", dm: true },
   // Only the owner sees the answer, anywhere they ask (#396).
   { name: "usage", description: "Your providers' usage, refreshed now by Gyredeck (only you see it)", dm: true },
+  // One member of the room the post follows, picked from its roster (#500). Last, so the
+  // commands before it keep their places.
+  {
+    name: "mention",
+    description: "Send a message or files to one member of this room",
+    options: [
+      { type: 3, name: "session", description: "Who it is for — pick from the room's members", required: true, autocomplete: true },
+      { type: 3, name: "message", description: "What to say", max_length: 4096 },
+      ...Array.from({ length: 10 }, (_, i) => ({ type: 11, name: i ? `file${i + 1}` : "file", description: "A file to send (10 MB, image, PDF or text)" })),
+    ],
+  },
 ];
+// /mention's answers, as the approved frames word them (#500).
+export const MENTION_NOT_OWNER = "Only the paired owner can use /mention.";
+export const MENTION_NOT_POST = "Not sent: /mention works only inside a room's post.";
+export const MENTION_EMPTY = "Not sent: add a message, a file, or both.";
+export const mentionGone = (name) => `Not sent: ${name} is no longer in this room. Pick again from the list.`;
+export const mentionTaken = (seq) => `✓ In the room · seq ${seq}`;
+/** Autocomplete entries Discord shows at most, and the length of each one's name. */
+export const CHOICES_MAX = 25;
+export const CHOICE_NAME_MAX = 100;
+// Room left in a /mention's echo for the receipt edited onto it, so the edit fits too.
+const RECEIPT_ROOM = `\n${mentionTaken("")}`.length + 20;
+/** The whole echo of a /mention, receipt room left out: within one Discord message (X2). */
+export const ECHO_MAX = MESSAGE_LIMIT - RECEIPT_ROOM;
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+/** `text` in at most `max` UTF-16 units, cut between graphemes and ending "…" when cut: never
+ *  through a surrogate pair or a joined emoji (#500 X3). */
+export function cutText(text, max) {
+  const s = String(text ?? "");
+  if (s.length <= max) return s;
+  if (max < 1) return "";
+  let out = "";
+  for (const { segment } of graphemes.segment(s)) {
+    if (out.length + segment.length + 1 > max) break;
+    out += segment;
+  }
+  return `${out}…`;
+}
+
+/** What a /mention shows in its post (#500): who it went to, the message cut to fit, and its
+ *  files by name. The header is whole; past what fits, the file list ends on whole lines and
+ *  says how many more, and the message takes what is left (X2). The room gets it all. */
+export function mentionEcho(name, text, fileNames = []) {
+  const header = `→ ${name} · ask`;
+  let files = fileNames.map((n) => `(file: ${n})`);
+  const fixed = (list) => [header, ...list].join("\n").length;
+  if (fixed(files) > ECHO_MAX) {
+    const more = (k) => `…and ${files.length - k} more file${files.length - k === 1 ? "" : "s"}`;
+    let kept = files.length;
+    while (kept > 0 && fixed([...files.slice(0, kept), more(kept)]) > ECHO_MAX) kept--;
+    files = [...files.slice(0, kept), more(kept)];
+  }
+  const body = text ? cutText(text, ECHO_MAX - fixed(files) - 1) : "";
+  return [header, ...(body ? [body] : []), ...files].join("\n");
+}
 /** How long /status waits for the app before it says the answer is not there (#206). */
 const STATUS_WAIT_MS = 10_000;
 const STATUS_ROOMS_SHOWN = 25;
@@ -560,19 +619,111 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
     const attached = Array.isArray(p.attachments) ? p.attachments : [];
     if (!say.text && !attached.length) return botReply(p.channelId, p.messageId, "Not sent: there is no text to send.");
     if (say.text.length > SAY_MAX_TEXT) {
-      return botReply(p.channelId, p.messageId, `Not sent: a room message is at most ${SAY_MAX_TEXT} characters and this one is ${say.text.length}. Split it.`);
+      return botReply(p.channelId, p.messageId, tooLong(say.text));
     }
-    if (!attached.length && !inbound.has(code)) return sayToRoom(code, p.channelId, p.messageId, say);
+    speak(code, p, say, attached);
+  });
+
+  const tooLong = (text) => `Not sent: a room message is at most ${SAY_MAX_TEXT} characters and this one is ${text.length}. Split it.`;
+
+  // The one way the owner's words reach a room, from a post or a /mention (#500): checked
+  // already, keyed by a Discord message of the post, in the order they were written. `key` is
+  // that message's id when it is not known yet (a /mention's own reply): its place in the
+  // order is taken now, and the say waits for the id.
+  function speak(code, p, say, attached, key = null) {
+    if (!key && !attached.length && !inbound.has(code)) return sayToRoom(code, p.channelId, p.messageId, say);
     // A post with files is said once they are on disk, and one written after it waits its
     // turn, so the room hears the owner in the order they wrote (#375).
     const turn = (inbound.get(code) ?? Promise.resolve())
-      .then(() => sayWithFiles(code, p, say, attached))
+      .then(async () => {
+        const messageId = key ? await key : p.messageId;
+        return sayWithFiles(code, { ...p, messageId }, say, attached);
+      })
       .catch((e) => fail("internal", e?.message, code))
       .finally(() => {
         if (inbound.get(code) === turn) inbound.delete(code);
       });
     inbound.set(code, turn);
+  }
+
+  // ── /mention (#500) ──
+
+  // Who a /mention's `session` names, in this order: everyone; an id in the room's roster now;
+  // the name the room shows exactly one member by, any case, trimmed. Anything else is refused
+  // under the best name known for it, never a raw id (X1).
+  function resolveSession(w, value) {
+    const raw = String(value ?? "").trim();
+    const wanted = raw.toLowerCase();
+    if (wanted === "everyone") return { to: "everyone", name: "everyone" };
+    const members = w.roster?.members ?? [];
+    const byId = members.find((m) => m.id === raw);
+    if (byId) return { to: byId.id, name: byId.name };
+    const byName = members.filter((m) => m.name.trim().toLowerCase() === wanted);
+    if (byName.length === 1) return { to: byName[0].id, name: byName[0].name };
+    const known = w.seen?.get(raw);
+    return { refused: known ?? (looksLikeId(raw) || !raw ? "that member" : raw) };
+  }
+  // A conversation id as the bridge takes one, long and with a digit: never shown as a name.
+  const looksLikeId = (s) => /^[A-Za-z0-9_-]{16,64}$/.test(s) && /\d/.test(s);
+
+  // The room whose current post this is, connected now, with the roster of this instance.
+  function mentionRoom(channelId) {
+    const code = roomOfThread(channelId);
+    const w = code ? workers.get(code) : null;
+    return { code, w };
+  }
+
+  // Answered at once from the roster the app last sent, never asked of anyone: Discord gives
+  // it 3 s. Nobody but the owner, and nowhere but a connected room's post, gets an entry.
+  discord.on("autocomplete", (a) => {
+    if (stopped) return;
+    const answer = (list) => {
+      Promise.resolve()
+        .then(() => a.respond(list))
+        .catch(() => {});
+    };
+    if (a.name !== "mention" || a.focused?.name !== "session" || !ownerId || a.userId !== ownerId) return answer([]);
+    const { w } = mentionRoom(a.channelId);
+    if (!w?.accepting || !w.roster) return answer([]);
+    const typed = String(a.focused.value ?? "").trim().toLowerCase();
+    const entries = [...w.roster.members.map((m) => ({ name: m.name, value: m.id })), { name: "everyone", value: "everyone" }];
+    answer(
+      entries
+        .filter((e) => e.name.toLowerCase().includes(typed))
+        .slice(0, CHOICES_MAX)
+        .map((e) => ({ name: cutText(e.name, CHOICE_NAME_MAX), value: e.value })),
+    );
   });
+
+  // Every check is made before anything shows in the post, with no wait, so a refusal is the
+  // owner's alone; then the public reply, and the say keyed by that reply's id goes the way a
+  // post's does, in its place among them.
+  function mentionCommand(c) {
+    const refuse = (content) => void c.reply({ content, ephemeral: true }).catch(() => {});
+    if (!ownerId || c.userId !== ownerId) return refuse(MENTION_NOT_OWNER);
+    const { code, w } = mentionRoom(c.channelId);
+    if (!code) return refuse(MENTION_NOT_POST);
+    if (!w?.accepting) return refuse("Not sent: this room is no longer connected to Discord.");
+    const pick = resolveSession(w, c.options?.session);
+    if (pick.refused) return refuse(mentionGone(cutText(pick.refused, CHOICE_NAME_MAX)));
+    // Said as typed: leading spaces or blank lines can be the shape of what was written.
+    const raw = String(c.options?.message ?? "");
+    const text = raw.trim() ? raw : "";
+    const attached = Array.isArray(c.attachments) ? c.attachments : [];
+    if (!text && !attached.length) return refuse(MENTION_EMPTY);
+    if (text.length > SAY_MAX_TEXT) return refuse(tooLong(text));
+    const filesWrong = filesRefused(attached);
+    if (filesWrong) return refuse(filesWrong);
+    const name = cutText(pick.name, CHOICE_NAME_MAX);
+    const echo = mentionEcho(name, text, attached.map((a) => displayName(a?.name)));
+    const key = c.reply({ content: echo, ephemeral: false, allowedMentions: { parse: [] } }).then((r) => {
+      if (!r?.id) throw new Error("Could not post the /mention reply in Discord.");
+      return r.id;
+    });
+    // Its outcome is the turn's to say; meanwhile it is not left unhandled.
+    key.catch(() => {});
+    speak(code, { channelId: c.channelId, authorId: c.userId }, { kind: "ask", to: pick.to, text, mention: { name, echo } }, attached, key);
+  }
 
   // The owner's files, downloaded into the room's folder before the say that names them
   // (#375). Every check that needs no download is made for every file first, so a post
@@ -686,13 +837,22 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
     return Promise.race([run(ctl.signal), late]).finally(() => clock.clearTimeout(handle));
   }
 
-  async function ownerFiles(code, messageId, attached) {
-    if (attached.length > FILES_MAX) return { refused: `Not sent: at most ${FILES_MAX} files in one post.` };
-    const list = attached.map((a) => ({ url: a?.url, name: displayName(a?.name), size: a?.size }));
-    for (const a of list) {
-      if (Number(a.size) > FILE_MAX_BYTES) return { refused: `Not sent: ${a.name} is over 10 MB.` };
-      if (!fileUrl(a.url)) return { refused: `Not sent: ${a.name} is not a file Discord holds.` };
+  // What refuses a post's files before any is fetched: how many, the size each one claims, and
+  // where it is. Null when they may be downloaded.
+  function filesRefused(attached) {
+    if (attached.length > FILES_MAX) return `Not sent: at most ${FILES_MAX} files in one post.`;
+    for (const a of attached) {
+      const name = displayName(a?.name);
+      if (Number(a?.size) > FILE_MAX_BYTES) return `Not sent: ${name} is over 10 MB.`;
+      if (!fileUrl(a?.url)) return `Not sent: ${name} is not a file Discord holds.`;
     }
+    return null;
+  }
+
+  async function ownerFiles(code, messageId, attached) {
+    const refused = filesRefused(attached);
+    if (refused) return { refused };
+    const list = attached.map((a) => ({ url: a?.url, name: displayName(a?.name), size: a?.size }));
     const dir = roomFolder(code);
     const files = [];
     const refuse = (refused) => {
@@ -813,6 +973,13 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
     if (stopped) return;
     if (c.name === "status") return void statusCommand(c).catch((e) => fail("internal", e?.message));
     if (c.name === "usage") return void usageCommand(c).catch((e) => fail("internal", e?.message));
+    if (c.name === "mention") {
+      try {
+        return mentionCommand(c);
+      } catch (e) {
+        return fail("internal", e?.message);
+      }
+    }
     if (c.name !== "disconnect") return;
     command(c).catch((e) => fail("internal", e?.message));
   });
@@ -1133,10 +1300,11 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
   // it already has (#205 r1).
   function sayToRoom(code, threadId, discordMessageId, say, files = []) {
     const rs = state.rooms[code];
-    const { kind, to, text, replyToSeq } = say;
+    const { kind, to, text, replyToSeq, mention } = say;
     // The owner who typed it is kept with it: a retry after the owner changed carries the old
-    // id, which the app's Keychain check refuses (#205 audit).
-    const line = { room: code, threadId, discordMessageId, ownerId, kind, to, text, ...(replyToSeq != null ? { replyToSeq } : {}), ...(files.length ? { files } : {}) };
+    // id, which the app's Keychain check refuses (#205 audit). A /mention keeps its echo and
+    // the name it went to, for its receipt; neither goes to the app (#500).
+    const line = { room: code, threadId, discordMessageId, ownerId, kind, to, text, ...(replyToSeq != null ? { replyToSeq } : {}), ...(files.length ? { files } : {}), ...(mention ? { mention } : {}) };
     (rs.saying ??= []).push(line);
     try {
       save();
@@ -1148,7 +1316,12 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
     spoken.delete(discordMessageId);
     spoken.set(discordMessageId, false);
     while (spoken.size > SPOKEN_MAX) spoken.delete(spoken.keys().next().value);
-    send({ t: "say", ...line });
+    send(sayLine(line));
+  }
+
+  // A saved say as the app takes it: what only the receipt needs stays here.
+  function sayLine({ mention, ...line }, extra = {}) {
+    return { t: "say", ...line, ...extra };
   }
 
   function botReply(threadId, replyTo, content) {
@@ -1169,7 +1342,7 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
     }
     const code = Object.keys(state.rooms).find((c) => !c.includes("@") && (state.rooms[c].saying ?? []).some((l) => l.discordMessageId === id));
     if (!code) return;
-    enqueue(worker(code), { op: "receipt", id, ok: msg.ok === true && Number.isInteger(msg.seq), error: msg.error, names: msg.names });
+    enqueue(worker(code), { op: "receipt", id, ok: msg.ok === true && Number.isInteger(msg.seq), seq: msg.seq, error: msg.error, names: msg.names });
   }
 
   async function receipt(w, item) {
@@ -1179,12 +1352,24 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
     const line = item.line ?? rs.saying[at];
     try {
       if (item.ok) {
-        await discord.react({ threadId: line.threadId, messageId: item.id, emoji: SENT });
+        if (line.mention) {
+          // A /mention's reply says it was taken, on itself (#500).
+          await discord.botEdit({ channelId: line.threadId, messageId: item.id, content: `${line.mention.echo}\n${mentionTaken(item.seq)}`, allowedMentions: { parse: [] } });
+        } else {
+          await discord.react({ threadId: line.threadId, messageId: item.id, emoji: SENT });
+        }
         if (rs.needsYou && rs.threadId === line.threadId) {
           const tags = await tagsFor(rs.forumId ?? forumId);
           await discord.editThread(rs.threadId, { appliedTags: [tags.open] });
           rs.needsYou = false;
         }
+      } else if (line.mention) {
+        // Refused by the room after the reply showed: answered under it in the frame's words,
+        // by the name it went to, never the id (#500 X1). Names come back only when nobody in
+        // the room is that member now.
+        const { name } = line.mention;
+        const said = Array.isArray(item.names) ? mentionGone(name) : String(item.error ?? "Not sent: the room refused it.").split(String(line.to)).join(name);
+        await discord.botSend({ threadId: line.threadId, content: said, replyTo: item.id, allowedMentions: { parse: [], repliedUser: false } });
       } else {
         const names = Array.isArray(item.names) && item.names.length ? `\nNames that work: ${item.names.map(String).join(", ")}` : "";
         // The app's error is already a sentence written for the post.
@@ -1225,7 +1410,7 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
     resaid.add(w.code);
     // A line saved before owners were kept with it names nobody, and is refused, never sent
     // as whoever is paired now.
-    for (const line of state.rooms[w.code]?.saying ?? []) send({ t: "say", ...line, ownerId: line.ownerId ?? "", retry: true });
+    for (const line of state.rooms[w.code]?.saying ?? []) send(sayLine(line, { ownerId: line.ownerId ?? "", retry: true }));
   }
 
   async function quietPrompt(w) {
@@ -1297,7 +1482,7 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
         if (e?.kind !== "network") {
           return commandsSaid(e?.kind === "permission" ? "missing_permission" : "internal", `Could not register /disconnect: ${e?.message}`);
         }
-        if (!failed) commandsSaid("commands_unregistered", "Could not register /disconnect, /status and /usage yet; retrying.");
+        if (!failed) commandsSaid("commands_unregistered", "Could not register /disconnect, /status, /usage and /mention yet; retrying.");
         failed = true;
         await wait(backoff);
         backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
@@ -1336,6 +1521,11 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
   async function tagsFor(forum) {
     if (!tagCache.has(forum)) tagCache.set(forum, await discord.ensureTags(forum, TAGS));
     return tagCache.get(forum);
+  }
+
+  function forgetRoster(w) {
+    w.roster = null;
+    w.seen = new Map();
   }
 
   function worker(code) {
@@ -1987,6 +2177,8 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
         const known = w.createdAt ?? state.rooms[msg.room]?.createdAt ?? null;
         if (createdAt != null && known != null && createdAt !== known) w.highSeq = 0;
         if (createdAt != null) w.createdAt = createdAt;
+        // Another instance's roster, and the names it held, are never this one's (#500).
+        if (w.roster?.createdAt !== createdAt) forgetRoster(w);
         w.accepting = true;
         w.members = Array.isArray(msg.members) ? msg.members.map(String) : [];
         const r = msg.resume;
@@ -2066,6 +2258,7 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
         const w = workers.get(msg.room);
         if (!w?.accepting) return fail("room_unknown", "That room is not connected.", msg.room);
         w.accepting = false;
+        forgetRoster(w);
         for (const [id, p] of Object.entries(prompts())) if (p.room === msg.room) delete prompts()[id];
         for (const [key, i] of Object.entries(posting())) if (i.meta.room === msg.room) delete posting()[key];
         try {
@@ -2073,6 +2266,24 @@ export function createConnector({ discord, out, clock = realClock, fetchFile = (
         } catch {}
         const reason = msg.reason === "closed" || msg.reason === "ended" ? msg.reason : "disconnected";
         return enqueue(w, { op: "close", reason, id: typeof msg.id === "string" && msg.id ? msg.id : null, inst: w.createdAt });
+      }
+      case "roster": {
+        // Only for the instance followed now: one sent before its connect, or for an earlier
+        // instance of the code, is dropped and never used (#500).
+        const w = workers.get(String(msg.room ?? ""));
+        if (!w?.accepting || !Number.isFinite(msg.createdAt) || msg.createdAt !== w.createdAt || !Array.isArray(msg.members)) return;
+        const members = msg.members
+          .filter((m) => typeof m?.id === "string" && m.id && typeof m?.name === "string")
+          .map((m) => ({ id: m.id, name: m.name }));
+        w.roster = { createdAt: msg.createdAt, members };
+        // Every name this instance has shown, so a pick of one who left is refused by name.
+        w.seen ??= new Map();
+        for (const m of members) {
+          w.seen.delete(m.id);
+          w.seen.set(m.id, m.name);
+        }
+        while (w.seen.size > SEEN_MAX) w.seen.delete(w.seen.keys().next().value);
+        return;
       }
       case "status":
         return statusAnswer(msg);

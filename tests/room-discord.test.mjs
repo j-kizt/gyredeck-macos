@@ -554,6 +554,26 @@ test("the owner's address is never guessed: a shared name, a name that is also a
   }
 });
 
+test("#500 an owner ask to a conversation id that left is refused unknown_recipient", async () => {
+  const h = await startBridge();
+  try {
+    const { code } = await roomWithRelay(h, ["peer-a", "peer-b"]);
+    const owner = (body) => h.call("POST", `/mail/${code}`, { from: OWNER_DISCORD_SENDER, kind: "ask", ...body });
+    // Premise: an id in the room is taken as that member, which is what /mention sends.
+    const taken = await owner({ to: "peer-b", text: "while here" });
+    assert.equal(taken.status, 202, JSON.stringify(taken.body));
+    assert.equal((await readRoom(h, code)).find((m) => m.seq === taken.body.seq).to, "peer-b");
+    assert.equal((await h.call("DELETE", `/sync/rooms/${code}/members/peer-b`)).status, 200);
+    const gone = await owner({ to: "peer-b", text: "after it left" });
+    assert.equal(gone.status, 400, JSON.stringify(gone.body));
+    assert.equal(gone.body.error, "unknown_recipient");
+    assert.ok(Array.isArray(gone.body.names), "the names that work come with it");
+    assert.ok(!(await readRoom(h, code)).some((m) => m.text === "after it left"), "nothing reaches the room");
+  } finally {
+    await h.stop();
+  }
+});
+
 test("the owner's posts are keyed by their Discord message: a retry is the same seq, the same words twice are two", async () => {
   const h = await startBridge();
   try {

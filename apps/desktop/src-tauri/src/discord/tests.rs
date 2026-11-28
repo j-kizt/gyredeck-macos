@@ -2820,6 +2820,9 @@ fn ipc_the_real_child_round_trips_every_new_field() {
     let core = Arc::clone(&f.state.core);
     thread::spawn(move || read_child(stdout, &core, epoch));
     wait_until("ready", || lock(&f.state.hub).ready);
+    // A roster the child must take without an error (#500): sent after `ready`, which would
+    // clear an error said before it.
+    lock(&f.state.hub).set_agents(ROOM, &roster_with(&[("agent-a1", "Codex")]));
 
     let anchor = || lock(&f.state.hub).resume_of(ROOM, Some(CREATED));
     wait_until("both posted, with their message id", || anchor().is_some_and(|resume| resume.last_acked == 2 && resume.last_msg_id.is_some()));
@@ -7095,4 +7098,114 @@ fn usage_percent_follows_the_apps_usage_mode() {
     assert_eq!((used["mode"].clone(), used["providers"][0]["lines"][0]["pct"].clone()), (serde_json::json!("used"), serde_json::json!(30)));
     assert_eq!((left["mode"].clone(), left["providers"][0]["lines"][0]["pct"].clone()), (serde_json::json!("left"), serde_json::json!(70)));
     assert_eq!(used["providers"][0]["lines"].as_array().map(Vec::len), Some(1), "windows only, never the Status line");
+}
+
+// ── #500: the roster the child checks a /mention against ──
+
+/// A hub with a child that is only a sink, drained by hand so every line is seen in order.
+fn roster_hub() -> Hub {
+    let mut hub = Hub::default();
+    hub.channel = Some(ChildChannel::new(Box::new(std::io::sink())));
+    hub
+}
+
+fn drained(hub: &mut Hub) -> Vec<serde_json::Value> {
+    std::iter::from_fn(|| hub.next_line()).map(|line| serde_json::from_str(&line).unwrap()).collect()
+}
+
+fn roster_with(members: &[(&str, &str)]) -> Roster {
+    Roster { members: members.iter().map(|(id, shown)| RoomMember { id: id.to_string(), shown: shown.to_string() }).collect(), created_at: Some(CREATED), seq: None }
+}
+
+const ROSTER_LINE: &str = include_str!("../../../../../tests/discord/roster-line.json");
+
+#[test]
+fn roster_line_is_camel_case_as_the_child_reads_it() {
+    let mut hub = roster_hub();
+    hub.connect(ROOM, vec![], Some(CREATED)).unwrap();
+    hub.set_agents(ROOM, &roster_with(&[("agent-b2", "Codex / Gyre Audit"), ("agent-a1", "Claude Code / Gyre")]));
+    let lines = drained(&mut hub);
+    let expected: serde_json::Value = serde_json::from_str(ROSTER_LINE).unwrap();
+    assert_eq!(of_kind(&lines, "roster"), vec![&expected], "the same line the connector test feeds the child");
+}
+
+#[test]
+fn roster_goes_after_connect_and_holds_only_agents() {
+    let mut hub = roster_hub();
+    hub.connect(ROOM, vec![], Some(CREATED)).unwrap();
+    let relay = relay_member(ROOM);
+    hub.set_agents(ROOM, &roster_with(&[
+        ("agent-a1", "Claude Code / Gyre"),
+        (relay.as_str(), "Discord"),
+        (OWNER_SENDER, "You"),
+        (ROOM_SENDER, "Room"),
+        (APP_SENDER, "You (via Gyredeck)"),
+    ]));
+    let lines = drained(&mut hub);
+    let kinds: Vec<&str> = lines.iter().map(|line| line["t"].as_str().unwrap()).collect();
+    assert_eq!(kinds, vec!["connect", "roster"], "the roster follows its room's connect");
+    assert_eq!(lines[1]["members"], serde_json::json!([{ "id": "agent-a1", "name": "Claude Code / Gyre" }]), "never the relay or a reserved sender");
+    assert_eq!(lines[1]["createdAt"], CREATED);
+}
+
+#[test]
+fn roster_is_sent_again_only_when_the_agents_change() {
+    let mut hub = roster_hub();
+    hub.connect(ROOM, vec![], Some(CREATED)).unwrap();
+    hub.set_agents(ROOM, &roster_with(&[("a", "A"), ("b", "B")]));
+    drained(&mut hub);
+    hub.set_agents(ROOM, &roster_with(&[("b", "B"), ("a", "A")]));
+    assert!(of_kind(&drained(&mut hub), "roster").is_empty(), "the same members in another order are no change");
+    hub.set_agents(ROOM, &roster_with(&[("a", "A renamed"), ("b", "B")]));
+    let renamed = drained(&mut hub);
+    assert_eq!(of_kind(&renamed, "roster")[0]["members"], serde_json::json!([{ "id": "a", "name": "A renamed" }, { "id": "b", "name": "B" }]));
+    hub.set_agents(ROOM, &roster_with(&[("a", "A renamed")]));
+    let left = drained(&mut hub);
+    assert_eq!(of_kind(&left, "roster")[0]["members"], serde_json::json!([{ "id": "a", "name": "A renamed" }]), "one who left is gone from it");
+}
+
+#[test]
+fn many_roster_changes_hold_one_entry_and_send_the_latest() {
+    let mut hub = roster_hub();
+    hub.connect(ROOM, vec![], Some(CREATED)).unwrap();
+    for n in 0..100 {
+        hub.set_agents(ROOM, &roster_with(&[("a", &format!("A{n}"))]));
+    }
+    assert_eq!(hub.outbox.iter().filter(|out| matches!(out, Out::Roster { .. })).count(), 1, "one roster entry per room, however often it changed");
+    let rosters: Vec<serde_json::Value> = of_kind(&drained(&mut hub), "roster").into_iter().cloned().collect();
+    assert_eq!(rosters.len(), 1);
+    assert_eq!(rosters[0]["members"], serde_json::json!([{ "id": "a", "name": "A99" }]), "read when written: the latest");
+}
+
+#[test]
+fn roster_is_sent_after_connect_and_to_a_new_child_without_the_relay() {
+    let f = fixture("roster", Some(TOKEN));
+    let buffer = f.attach_buffer();
+    let relay = relay_member(ROOM);
+    f.members(ROOM, &[("founder-1", "Claude Code / Lead"), (relay.as_str(), "Discord")]);
+    f.state.connect(ROOM, APP_WORD).unwrap();
+    wait_until("the roster line", || !of_kind(&buffer.lines(), "roster").is_empty());
+    let lines = buffer.lines();
+    let at = |t: &str| lines.iter().position(|line| line["t"] == t).unwrap();
+    assert!(at("connect") < at("roster"), "the child knows the room before its roster");
+    assert_eq!(of_kind(&lines, "roster")[0]["members"], serde_json::json!([{ "id": "founder-1", "name": "Claude Code / Lead" }]));
+
+    wait_until("a first open", || !f.source.opens.lock().unwrap().is_empty());
+    f.members(ROOM, &[("founder-1", "Claude Code / Lead"), ("peer-b", "Antigravity"), (relay.as_str(), "Discord")]);
+    f.stream(ROOM, &[mail(1, "gyredeck-room", "everyone", "notice", "Antigravity joined this room."), mail(2, "peer-b", "everyone", "tell", "hello")]);
+    wait_until("a second roster", || of_kind(&buffer.lines(), "roster").len() == 2);
+    wait_until("both messages", || of_kind(&buffer.lines(), "message").len() == 2);
+    assert_eq!(of_kind(&buffer.lines(), "roster").len(), 2, "a line from an unchanged roster sends no roster");
+    assert_eq!(
+        of_kind(&buffer.lines(), "roster")[1]["members"],
+        serde_json::json!([{ "id": "founder-1", "name": "Claude Code / Lead" }, { "id": "peer-b", "name": "Antigravity" }])
+    );
+
+    let again = SharedBuf::default();
+    lock(&f.state.hub).attach(ChildChannel::new(Box::new(again.clone())), BotToken::parse(TOKEN).unwrap(), f.dir.join("discord-state.json").display().to_string());
+    wait_until("the new child's roster", || !of_kind(&again.lines(), "roster").is_empty());
+    let fresh = again.lines();
+    let at = |t: &str| fresh.iter().position(|line| line["t"] == t).unwrap();
+    assert!(at("connect") < at("roster"), "a new child is told the roster after the room's connect");
+    assert_eq!(of_kind(&fresh, "roster")[0]["members"].as_array().unwrap().len(), 2, "the roster held, with no change needed");
 }

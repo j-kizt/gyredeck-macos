@@ -190,9 +190,10 @@ export function createFakeDiscord({ forums = [FORUM], identity } = {}) {
       events.emit("reaction", fields);
     },
     command(fields) {
-      const reply = async ({ content, ephemeral }) => {
+      const reply = async ({ content, ephemeral, allowedMentions }) => {
+        if (fake.gate) await fake.gate("reply", { content, ephemeral });
         const id = ephemeral ? null : `M${++n}`;
-        fake.replies.push({ content, ephemeral: Boolean(ephemeral), id, channelId: fields.channelId });
+        fake.replies.push({ content, ephemeral: Boolean(ephemeral), id, channelId: fields.channelId, allowedMentions });
         if (id) fake.own.push({ channelId: fields.channelId, content, id, at: fake.now() });
         await fake.after?.("reply", { content, id });
         return id ? { id } : null;
@@ -211,6 +212,20 @@ export function createFakeDiscord({ forums = [FORUM], identity } = {}) {
       events.emit("command", { name: "disconnect", inThread: fake.threads.has(fields.channelId), ...fields, reply, defer, edit });
     },
     interactions: [],
+    // An autocomplete as the adapter emits it; what the connector answered lands in `choices`
+    // (null until it answers).
+    autocomplete(fields) {
+      const asked = { choices: null };
+      events.emit("autocomplete", {
+        name: "mention",
+        ...fields,
+        focused: { name: "session", value: "", ...fields.focused },
+        respond: async (choices) => {
+          asked.choices = choices;
+        },
+      });
+      return asked;
+    },
     async destroy() {
       fake.destroyed = true;
     },

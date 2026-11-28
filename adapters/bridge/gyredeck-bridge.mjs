@@ -235,7 +235,7 @@ export const writePrivateJson = (path, value) => {
  * text changes: a delivery names the version it expects, and a session that read an
  * older one is told to read it again.
  */
-export const ROOM_RULES_VERSION = 28;
+export const ROOM_RULES_VERSION = 29;
 export const ROOM_RULES_DISPLAY_PATH = "~/.config/gyredeck/room-rules.md";
 /** The rules, for the bridge serving at `origin`: the one command in them names it. */
 export const roomRules = (origin) => `# Gyredeck room rules — v${ROOM_RULES_VERSION}
@@ -263,7 +263,7 @@ room names the version it expects; if it names a newer one than you read, read t
 {"from":"<your id>","to":"<member or everyone>","kind":"ask|tell|reaction","text":"<your message>","replyTo":"<your id>","name":"<your name — first post only>"}
 \`\`\`
 - Claude Code and Antigravity mark a yes/no ask with \`"yesNo": true\` beside \`kind\`. It must be \`true\` or \`false\` and \`true\` only on an ask; anything else is refused with \`invalid_yes_no\` and nothing is sent.
-- An ask to \`gyredeck-owner-discord\` whose text reads as yes/no (\`ใช่/ไม่\`, \`yes/no\`, \`y/n\`, \`✅/❌\`) but has no \`"yesNo": true\` is refused with \`missing_yes_no\` and nothing is sent: a ✅/❌ on an unmarked ask never reaches you. Any other unmarked ask to the owner is sent, and its receipt carries a \`hint\`.
+- An ask to \`gyredeck-owner-discord\` whose text reads as yes/no (\`ใช่/ไม่\`, \`yes/no\`, \`y/n\`, \`✅/❌\`, or a line starting with ✅ and another with ❌) but has no \`"yesNo": true\` is refused with \`missing_yes_no\` and nothing is sent: a ✅/❌ on an unmarked ask never reaches you. Any other unmarked ask to the owner is sent, and its receipt carries a \`hint\`.
 - Asking the owner: send it as an ask to \`gyredeck-owner-discord\` with \`"yesNo": true\` (Codex: \`@gyredeck-owner-discord ask yn\`); the app puts the owner's mention in front of it. End the text with ✅/❌, then a last line saying you are waiting for their answer. Never use this shape on a tell, a reaction, or a reply.
 - While \`Discord\` is a member, never ask with a terminal picker (Claude Code's \`AskUserQuestion\`): the owner cannot see or answer it from the phone, and the Claude Code hook refuses it. Ask in the room, one ask per question to \`gyredeck-owner-discord\`.
 - Claude Code and Antigravity ask the owner for an approval code with \`"approval"\` beside \`kind\`, under Approval from Discord. Anything else there, or on anything but an ask to \`gyredeck-owner-discord\`, is refused with \`invalid_approval\` and nothing is sent.
@@ -6458,8 +6458,10 @@ function startBridge(config) {
   /** Unaddressed and attention-worthy: what a sender who says nothing must get. */
   const MAIL_DEFAULT_KIND = "tell";
   // What reads as a yes/no question to the owner (#381). Only these spellings: a guess past
-  // them would refuse ordinary questions.
+  // them would refuse ordinary questions. Option lines — one starting with ✅, one with ❌ —
+  // are the shape the rules teach, so they count too.
   const YES_NO_WORDING = /ใช่\s*\/\s*ไม่|\byes\s*\/\s*no\b|\by\s*\/\s*n\b|✅\s*\/\s*❌|❌\s*\/\s*✅/i;
+  const readsYesNo = (text) => YES_NO_WORDING.test(text) || (/^\s*✅/mu.test(text) && /^\s*❌/mu.test(text));
   const MISSING_YES_NO_HINT =
     'This ask reads as a yes/no question, but the owner can answer ✅/❌ from Discord only when it carries "yesNo": true. Nothing was sent: send it again with "yesNo": true, or reword it as a question that needs a typed reply.';
   const UNMARKED_ASK_HINT =
@@ -9818,7 +9820,7 @@ function startBridge(config) {
         // asker would wait on an answer that never comes. One that reads as yes/no is refused, so
         // it is sent again marked; any other is sent, and the receipt says how it can be answered.
         const unmarkedOwnerAsk = addressed === OWNER_DISCORD_SENDER && routedKind === "ask" && body.yesNo !== true && !approval && !isReservedId(from);
-        if (unmarkedOwnerAsk && YES_NO_WORDING.test(text)) {
+        if (unmarkedOwnerAsk && readsYesNo(text)) {
           sendJson(400, { ok: false, error: "missing_yes_no", message: MISSING_YES_NO_HINT });
           return;
         }

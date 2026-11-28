@@ -430,13 +430,12 @@ const hookCommandPath = () => {
 };
 const MAIL_MAX_TEXT = 2_000;
 // A post in a session's name takes its own key (#294, #403 F2), handed only through the broker:
-// with none in a delivery, a command would only be refused, so none is printed. A delivery can
-// lack it for two reasons the hook cannot tell apart: it did not come through the broker, or the
-// broker held it over from an earlier process of this session (#403 audit M1).
+// with none in a delivery, a command would only be refused, so none is printed. A delivery lacks
+// it only when it did not come through the broker: the broker stamps every batch it hands with
+// the key of the process it hands it to, held over or not (#403 R2).
 const NO_KEY_ANSWER =
   "REPLY — not available in this delivery: a post in your name takes your own key, and this delivery carries" +
-  " none. Either it did not come through the Gyredeck broker, or it was held over from an earlier process of" +
-  " this session. A later delivery through the broker carries the key in its reply command; answer this mail" +
+  " none: it did not come through the Gyredeck broker. A later delivery through the broker carries the key in its reply command; answer this mail" +
   " then. If none comes, tell the person at this terminal; nothing you send by hand without the key would be accepted.";
 /** `from` the desktop app uses when the person sends a message themselves. */
 const APP_SENDER = "gyredeck";

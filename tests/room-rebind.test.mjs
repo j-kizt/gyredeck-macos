@@ -195,6 +195,36 @@ test("#332 a member confirmed with no binding known is shut out by its first one
   }
 });
 
+test("#332 a password minted before the first binding the bridge sees survives it, so one paste is enough", async () => {
+  const h = await startBridge();
+  try {
+    // A founder confirmed with no binding known (the app restarted the broker): still shut out
+    // by its first binding, but the password the person is pasting is not taken with it.
+    const created = await h.call("POST", "/sync/rooms", { conversationId: "founder-1" });
+    const code = created.body.room;
+    const forFounder = (await h.call("POST", `/sync/rooms/${code}/members/founder-1/join-code`, {})).body.code;
+    // A member joined before its session was ever bound, given its password the same way.
+    await h.call("POST", `/sync/rooms/${code}/members`, { conversationId: "member-b" });
+    const forMember = (await h.call("POST", `/sync/rooms/${code}/members/member-b/join-code`, {})).body.code;
+
+    // The hook binds, then presents the password, as confirmRoomPassword does.
+    await bound(h, "founder-1", 1);
+    assert.equal(await confirmedIn(h, "founder-1"), false, "the founder's first binding still shuts it out");
+    assert.equal((await h.call("POST", `/sync/rooms/${code}/confirm`, { conversationId: "founder-1", password: forFounder })).status, 200);
+    assert.equal(await confirmedIn(h, "founder-1"), true, "one paste lets the founder back in");
+    await bound(h, "member-b", 2);
+    assert.equal((await h.call("POST", `/sync/rooms/${code}/confirm`, { conversationId: "member-b", password: forMember })).status, 200);
+    assert.equal(await confirmedIn(h, "member-b"), true, "one paste lets the member in");
+
+    // Once a binding is known, a newer one still kills an unpasted password.
+    const later = (await h.call("POST", `/sync/rooms/${code}/members/member-b/join-code`, {})).body.code;
+    await bound(h, "member-b", 7);
+    assert.notEqual((await h.call("POST", `/sync/rooms/${code}/confirm`, { conversationId: "member-b", password: later })).status, 200, "a newer process cannot use it");
+  } finally {
+    await h.stop();
+  }
+});
+
 test("#332 a bridge restarted with the ledger knows each live binding, so the founder is not shut out", async () => {
   const h = await startBridge({ ledger: ["founder-1 4"] });
   try {

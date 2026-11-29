@@ -6169,7 +6169,10 @@ function startBridge(config) {
     const sync = syncRoomFor(conversationId);
     const member = sync?.room.members.get(conversationId);
     if (!member || member.relay === true || member.boundGeneration === generation) return;
-    takeJoinCode(sync.room, conversationId);
+    // The first binding the bridge has seen for the session is no proof the password predates
+    // its process: the hook binds just before presenting the one being pasted (owner, 2026-11-29,
+    // sync-tsu8 seq 40, accepting that an unpasted one outlives a process that exits unbound).
+    if (seen !== undefined) takeJoinCode(sync.room, conversationId);
     if (member.confirmed === true) shutOutNewProcess(sync.name, sync.room, conversationId);
   };
 

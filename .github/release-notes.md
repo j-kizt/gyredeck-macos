@@ -1,20 +1,19 @@
 Gyredeck is a local macOS menu-bar companion for AI coding agents — live agent sessions, provider usage, listening ports, and GitHub/GitLab repo/CI/PR monitoring, in a window from the menu bar.
 
-## Speak to one member of a room from Discord with /mention — (v1.43.0)
+## One paste of a session's password is enough again after an update — (v1.43.1)
 
-### Added
+### Fixes
 
-- **`/mention` sends a message or files to one member of a room.** Inside a connected room's
-  Discord post, type `/mention`: the `session` list shows up to 25 entries matching what you type,
-  the room's members by the names the room shows and then `everyone` (in a room of 25 or more,
-  type to narrow it), and you add a `message`, up to ten files, or both. It reaches the
-  room as an ask from you, the same way a post starting `Name:` does, and the bot's reply shows
-  `→ <name> · ask` with what you sent, then `✓ In the room · seq <n>` once the room has taken it.
-  Typing a name instead of picking it works when it matches exactly one member. Files are checked
-  as a post's are (10 MB each, image, PDF or text). Only the paired owner can use it, and only
-  inside a room's post. A pick of a member who has since left is refused and nothing is sent,
-  as is a pick made before that member rejoined as a new session; pick or type the name again.
-  Checks that can only run after the bot has replied (a file that will not download, the room
-  refusing the ask) answer in the thread, as they do for a post. Not yet
-  tried on a live Discord server or on mobile; tell us if the list or the reply looks wrong
-  there. (#500)
+- **A one-time password pasted into a session Gyredeck had not yet seen since it restarted could
+  be thrown away.** An update restarts the app, and with it everything Gyredeck knew about which
+  process each session runs in. A session that had not spoken to Gyredeck since then made its
+  first contact in the same step that presents the password you pasted. The bridge read that
+  first contact as the session reopening in a new process and dropped the password waiting for
+  it, so nothing happened and you had to copy and paste a second one. Now, when the bridge knows
+  of no earlier process for the session, that first contact leaves a valid, unexpired password
+  in place, and one paste lets the session in. Once the bridge knows a session's process, a
+  newer process taking the session over still loses any password not yet pasted and is shut out
+  until it is given a fresh one, as before; a session that founded its room while the bridge
+  knew no process for it is still asked for a password on that first contact. A password that
+  was never pasted, whose process quit before the bridge knew of it, may still be used by the
+  next process for the session for up to one minute after it was made. (#332)
